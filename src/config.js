@@ -7,17 +7,65 @@ const path = require('path');
 const posix = path.posix;
 const { execFileSync } = require('child_process');
 
+// Paths a patch may never touch, enforced both before applying the patch and
+// again as a post-apply `git diff-tree` cross-check.
+//
+// Rationale: blocking `.github/workflows/**` alone only stops DIRECT workflow
+// edits. CI code can also be reached INDIRECTLY, e.g. a malicious patch that:
+//   - adds a submodule via `.gitmodules` (submodule code is then fetched and
+//     may run in CI), or
+//   - rewrites `.git/hooks/*` so a later local operation executes it, or
+//   - flips `.gitattributes` to make a file run as a filter/diff driver, or
+//   - points Git LFS at an attacker-controlled endpoint via `.lfsconfig`.
+// These entry points are therefore blocked as well.
 const DEFAULT_BLOCKED_PATHS = [
   '.github/workflows/*',
   '.github/workflows/**',
   '.github/actions/*',
   '.github/actions/**',
+  // Indirect CI-execution surface.
+  '.gitmodules',
+  '.gitmodules/**',
+  '.git/hooks/**',
+  '.git/config',
+  '.gitattributes',
+  '.lfsconfig',
+  '.lfsconfig/**',
 ];
 
 function parseBoolEnv(name, defaultVal = false) {
   const raw = process.env[name];
   if (raw === undefined) return defaultVal;
   return ['1', 'true', 'yes', 'on'].includes(String(raw).trim().toLowerCase());
+}
+
+/**
+ * Resolve the effective patch blocklist.
+ *
+ * Precedence: explicit `overrides.blockedPatchPaths` > env > defaults.
+ * Env semantics:
+ *   - `BLOCKED_PATCH_PATHS` lists extra glob patterns.
+ *   - By default those patterns are ADDED to DEFAULT_BLOCKED_PATHS, so a typo
+ *     or an incomplete custom list can never silently weaken the guard.
+ *   - With `BLOCKED_PATCH_PATHS_MODE=replace` the env list replaces the
+ *     defaults entirely (for deployments that deliberately need that).
+ *
+ * @param {object} overrides Constructor overrides.
+ * @param {NodeJS.ProcessEnv} env Environment source.
+ * @returns {string[]} Effective glob patterns.
+ */
+function resolveBlockedPatchPaths(overrides, env) {
+  if (Array.isArray(overrides.blockedPatchPaths)) {
+    return [...overrides.blockedPatchPaths];
+  }
+  const raw = String(env.BLOCKED_PATCH_PATHS || '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const mode = String(env.BLOCKED_PATCH_PATHS_MODE || 'extend').trim().toLowerCase();
+  if (raw.length === 0) return [...DEFAULT_BLOCKED_PATHS];
+  if (mode === 'replace') return raw;
+  return [...new Set([...DEFAULT_BLOCKED_PATHS, ...raw])];
 }
 
 function parseIntEnv(name, defaultVal) {
@@ -282,7 +330,13 @@ class Settings {
 
     this.repoAliases = overrides.repoAliases ?? parseRepoAliases(process.env.REPO_ALIASES || '');
 
-    this.blockedPatchPaths = overrides.blockedPatchPaths ?? [...DEFAULT_BLOCKED_PATHS];
+    // SECURITY: BLOCKED_PATCH_PATHS was documented in .env.example but never
+    // read, so operators who "customised" the blocklist got a silent no-op and
+    // kept a false sense of protection. Wire it up, and make the semantics
+    // ADDITIVE: the built-in defaults can never be shrunk away by a typo or a
+    // stray env var, only extended. Use BLOCKED_PATCH_PATHS_MODE=replace to
+    // opt into full override (e.g. when a deployment genuinely never uses LFS).
+    this.blockedPatchPaths = resolveBlockedPatchPaths(overrides, process.env);
     this.allowSymlinkPatches = overrides.allowSymlinkPatches ?? parseBoolEnv('ALLOW_SYMLINK_PATCHES', false);
     this.maxPatchBytes = overrides.maxPatchBytes ?? parseIntEnv('MAX_PATCH_BYTES', 5 * 1024 * 1024);
     this.maxGitProxyBodyBytes = overrides.maxGitProxyBodyBytes ?? parseIntEnv('MAX_GIT_PROXY_BODY_BYTES', 16 * 1024 * 1024);

@@ -9,7 +9,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { execFileSync } = require('node:child_process');
 
-const { Settings } = require('../src/config');
+const { Settings, DEFAULT_BLOCKED_PATHS } = require('../src/config');
 const { createGatewayServer } = require('../src/app');
 const { decodeGitCQuoted, extractTouchedPaths } = require('../src/gitOps');
 
@@ -246,6 +246,103 @@ test('Node git-gateway end-to-end: /repos, admin persistence, clone proxy guardr
     await closeServer(gwServer);
     await closeServer(mockGh);
     await fsp.rm(tmp, { recursive: true, force: true });
+  }
+});
+
+
+test('SECURITY: patch blocklist covers indirect CI-execution surface', () => {
+  const settings = new Settings({ reposFile: path.join(__dirname, '..', 'repos.txt.example') });
+
+  // Direct workflow/action edits were already covered.
+  for (const p of [
+    '.github/workflows/ci.yml',
+    '.github/workflows/nested/deploy.yml',
+    '.github/actions/custom/action.yml',
+    '.github/actions/custom/nested/action.yml',
+  ]) {
+    assert.equal(settings.isPatchPathBlocked(p), true, `${p} must stay blocked`);
+  }
+
+  // Indirect execution surface: CI code can be reached without touching
+  // .github/ at all. Each of these must be blocked too.
+  for (const p of [
+    '.gitmodules',                 // adds a submodule that CI then checks out
+    '.git/hooks/pre-commit',       // arbitrary code on the next local git op
+    '.git/hooks/post-checkout',
+    '.git/config',                 // could rewrite remotes / filters
+    '.gitattributes',              // filter & diff drivers execute commands
+    '.lfsconfig',                  // redirects Git LFS to an attacker endpoint
+  ]) {
+    assert.equal(settings.isPatchPathBlocked(p), true, `${p} must be blocked (indirect CI execution)`);
+  }
+
+  // Normal code changes must remain allowed — the blocklist must not be so
+  // broad that it breaks legitimate pull requests.
+  for (const p of [
+    'src/index.js',
+    'src/app.js',
+    'package.json',
+    'README.md',
+    'Makefile',
+    'scripts/test.sh',
+    'test/fixtures/data.json',
+    '.github/dependabot.yml',
+  ]) {
+    assert.equal(settings.isPatchPathBlocked(p), false, `${p} must NOT be blocked`);
+  }
+
+  // Path traversal is always blocked regardless of the list.
+  assert.equal(settings.isPatchPathBlocked('../etc/passwd'), true);
+  assert.equal(settings.isPatchPathBlocked('src/../../outside.txt'), true);
+});
+
+
+test('SECURITY: BLOCKED_PATCH_PATHS env is honoured and additive by default', () => {
+  const reposFile = path.join(__dirname, '..', 'repos.txt.example');
+  const saved = {
+    pats: process.env.BLOCKED_PATCH_PATHS,
+    mode: process.env.BLOCKED_PATCH_PATHS_MODE,
+  };
+  const restore = () => {
+    if (saved.pats === undefined) delete process.env.BLOCKED_PATCH_PATHS;
+    else process.env.BLOCKED_PATCH_PATHS = saved.pats;
+    if (saved.mode === undefined) delete process.env.BLOCKED_PATCH_PATHS_MODE;
+    else process.env.BLOCKED_PATCH_PATHS_MODE = saved.mode;
+  };
+  const defaultsCount = DEFAULT_BLOCKED_PATHS.length;
+
+  try {
+    // --- env is EXTEND mode by default: custom pattern is added, and the
+    // --- built-in guard can never be accidentally shrunk by a typo.
+    delete process.env.BLOCKED_PATCH_PATHS_MODE;
+    process.env.BLOCKED_PATCH_PATHS = 'custom/secret/**';
+    {
+      const s = new Settings({ reposFile });
+      assert.equal(s.blockedPatchPaths.length, defaultsCount + 1);
+      assert.equal(s.isPatchPathBlocked('custom/secret/x.txt'), true, 'custom env pattern must apply');
+      // Regression: .env.example documented this variable for a long time while
+      // the code never read it — operators got a silent no-op.
+      assert.equal(s.isPatchPathBlocked('.gitmodules'), true, 'defaults must survive env extension');
+    }
+
+    // --- A value that omits the defaults must NOT weaken the guard.
+    process.env.BLOCKED_PATCH_PATHS = 'only/this';
+    {
+      const s = new Settings({ reposFile });
+      assert.equal(s.isPatchPathBlocked('.github/workflows/ci.yml'), true, 'workflows stay blocked');
+      assert.equal(s.isPatchPathBlocked('.gitmodules'), true, '.gitmodules stays blocked');
+    }
+
+    // --- Explicit replace mode is opt-in only.
+    process.env.BLOCKED_PATCH_PATHS_MODE = 'replace';
+    process.env.BLOCKED_PATCH_PATHS = 'only/**';
+    {
+      const s = new Settings({ reposFile });
+      assert.equal(s.blockedPatchPaths.length, 1);
+      assert.equal(s.isPatchPathBlocked('.gitmodules'), false);
+    }
+  } finally {
+    restore();
   }
 });
 

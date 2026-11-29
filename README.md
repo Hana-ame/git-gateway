@@ -36,12 +36,20 @@
 1. **彻底关闭 `git-receive-pack`（只读克隆代理）**：杜绝匿名任意建分支、删分支、force-push 风险；所有写入必须经 `POST /patches` 并被服务端强制约束在 `<nickname>/<original_branch>` 命名空间下。
 2. **原生 Agent 引导页 + 独立 TODO 端点**：支持路径别名映射（如 `path/to/repo -> Hana-ame/repo`），Admin 可通过带 Token 的 API 随时热更新全局/单库通用说明与 TODO 列表；内容作为**配置数据落盘**到 `CONTENT_DIR`（原子写 + `flock` 跨进程锁），容器重建/服务重启后依然存在。
 3. **内置 CI/CD 真实错误日志拉取**：不仅返回 `check_runs` 状态，还直接通过 GitHub REST API 拉取失败 Job 日志（安全处理 302 跳转，不向外部 Blob 泄露 Token），自动清除 ANSI 转义符并支持 `?tail=200`。
-4. **防 CI 投毒与隔离 Worktree**：默认拦截任何修改 `.github/workflows/*` 与 `.github/actions/*` 的 Patch；每次提交在临时 Worktree 中执行，失败不污染本地 Mirror。
+4. **防 CI 投毒与隔离 Worktree**：默认拦截直接改 `.github/workflows/*`、`.github/actions/*` 的 Patch，以及**间接执行面**——`.gitmodules`（引入 CI 会自动 checkout 的子模块）、`.git/hooks/**`、`.git/config`、`.gitattributes`（filter/diff driver 可执行命令）、`.lfsconfig`（可把 LFS 指向攻击者端点）；每次提交在临时 Worktree 中执行，失败不污染本地 Mirror。
 5. **默认用 `gh` CLI 管理认证**：服务启动时调用一次 `gh auth token` 并缓存（不阻塞事件循环），`/health` 会返回 `github_token_source: "gh_cli"`；如需覆盖，显式设置 `GITHUB_TOKEN` 即可（优先级更高）。无需 SSH 密钥，纯 HTTPS + GitHub REST API v3。
 
 ### 安全边界与纵深防御建议
 
-`git-gateway` 在网关层阻断 `.github/workflows/*`、`.github/actions/*` 篡改与 `mode 120000` 符号链接逃逸，并将写入锁定在 `<nickname>/<base_branch>`；生产仓库建议同时在上游 GitHub 设置中开启默认只读 `GITHUB_TOKEN`、不在 `pull_request` 工作流注入生产部署 Secret，以构成完整的纵深防御。
+`git-gateway` 在网关层阻断 `.github/workflows/*`、`.github/actions/*` 篡改、**间接 CI 执行面**（`.gitmodules`、`.git/hooks/**`、`.git/config`、`.gitattributes`、`.lfsconfig`）与 `mode 120000` 符号链接逃逸，并将写入锁定在 `<nickname>/<base_branch>`。
+
+> **为什么黑名单要覆盖间接执行面**：只拦 `.github/workflows/**` 挡的是*直接*改工作流。但恶意补丁可以不改 `.github/` 一个字节就拿到 CI 执行权——加一个 `.gitmodules` 子模块、改 `.git/hooks/*`、或用 `.gitattributes` 注册一个会执行命令的 filter。这些都必须一起拦住。
+>
+> 注意黑名单**有意不包含** `package.json`、`Makefile`、`scripts/*.sh`：它们是正常开发路径，拦掉会让 PR 无法合入。对它们的防护靠下一段的上游最小权限策略。
+>
+> 注意：`.git/hooks/**` 与 `.git/config` 属于 Git 元数据目录，正常情况下不会出现在补丁里；把它列入黑名单是纵深防御，用于拦截尝试写入这些路径的畸形/恶意补丁。
+
+生产仓库建议同时在上游 GitHub 设置中开启默认只读 `GITHUB_TOKEN`、不在 `pull_request` 工作流注入生产部署 Secret，并考虑使用 GitHub Environments 的审批门禁与 `permissions:` 最小化声明，以构成完整的纵深防御。
 
 ## 认证方式
 
