@@ -301,3 +301,20 @@ jobs:
           console.log('rules:', lines.length, '| negations:', negations.length);
           console.log('✓ repos.txt parsed');
           "
+
+  # 安全变异校验：把每条安全防线故意改回漏洞版本，测试必须变红。
+  # 手工「反向验证」只对做的那一次有效；这个 job 让它在每次 PR 都自动重跑，
+  # 防止安全测试退化成「永远绿的装饰」。
+  mutation:
+    name: Mutation / security defences
+    runs-on: ubuntu-latest
+    needs: [syntax, test]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.x
+      - name: Show mutants
+        run: node scripts/security-mutations.mjs --list
+      - name: Every security defence must be killed by a test
+        run: node scripts/security-mutations.mjs
