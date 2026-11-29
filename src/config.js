@@ -362,14 +362,25 @@ class Settings {
   }
 
   resolveGithubToken() {
+    // An explicitly supplied token always wins. This covers BOTH the
+    // constructor argument and a GITHUB_TOKEN / GH_TOKEN set in the process
+    // environment: an operator who exports a token expects it to be used, not
+    // silently overridden by whatever the host `gh` CLI happens to be logged
+    // into. (Previously only the constructor argument was honoured here, so
+    // `GITHUB_TOKEN=... node index.js` still reported source `gh_hosts_yml`
+    // and used the host credential — surprising and hard to debug.)
     if (this.explicitGithubToken) {
       this._tokenSource = 'env/arg';
       return this.explicitGithubToken;
     }
+    if (this.githubToken) {
+      this._tokenSource = 'env/arg';
+      return this.githubToken;
+    }
     if (this._tokenResolved) return this._cachedToken;
     this._tokenResolved = true;
 
-    // 1. Prefer borrowing host gh credentials (hosts.yml mount or GH_CLI_PATH / gh CLI)
+    // 1. Fall back to borrowing host gh credentials (hosts.yml mount or GH_CLI_PATH / gh CLI)
     if (this.useGhCli && this.allowGhCliFallback) {
       const yamlToken = parseGhHostsToken(path.join(this.ghConfigDir, 'hosts.yml'));
       if (yamlToken) {
@@ -393,13 +404,6 @@ class Settings {
       } catch {
         // gh not installed or not logged in
       }
-    }
-
-    // 2. Fallback to explicit API key env (GH_TOKEN / GITHUB_TOKEN)
-    if (this.githubToken) {
-      this._cachedToken = this.githubToken;
-      this._tokenSource = 'env/arg';
-      return this.githubToken;
     }
 
     this._tokenSource = 'none';

@@ -346,6 +346,62 @@ test('SECURITY: BLOCKED_PATCH_PATHS env is honoured and additive by default', ()
   }
 });
 
+
+test('SECURITY: explicitly configured GITHUB_TOKEN wins over host gh CLI credentials', () => {
+  const reposFile = path.join(__dirname, '..', 'repos.txt.example');
+  const saved = { gh: process.env.GITHUB_TOKEN, ghAlt: process.env.GH_TOKEN };
+  const restore = () => {
+    if (saved.gh === undefined) delete process.env.GITHUB_TOKEN;
+    else process.env.GITHUB_TOKEN = saved.gh;
+    if (saved.ghAlt === undefined) delete process.env.GH_TOKEN;
+    else process.env.GH_TOKEN = saved.ghAlt;
+  };
+
+  try {
+    // CI sets GITHUB_TOKEN=dummy-token and expects source `env/arg`. Before the
+    // fix, resolveGithubToken() only honoured the CONSTRUCTOR argument and let
+    // the host `gh` credentials win, so /health reported `gh_hosts_yml` and the
+    // gateway silently used the host token instead of the provided one.
+    process.env.GITHUB_TOKEN = 'explicit-env-token';
+    delete process.env.GH_TOKEN;
+    {
+      const s = new Settings({ reposFile });
+      assert.equal(s.tokenSource(), 'env/arg', 'GITHUB_TOKEN from env must be used');
+      assert.equal(s.resolveGithubToken(), 'explicit-env-token');
+    }
+
+    // GH_TOKEN is an accepted alias and must behave the same way.
+    delete process.env.GITHUB_TOKEN;
+    process.env.GH_TOKEN = 'alt-env-token';
+    {
+      const s = new Settings({ reposFile });
+      assert.equal(s.tokenSource(), 'env/arg', 'GH_TOKEN alias must be used');
+      assert.equal(s.resolveGithubToken(), 'alt-env-token');
+    }
+
+    // The constructor argument still has the highest precedence.
+    {
+      const s = new Settings({ reposFile, githubToken: 'ctor-token' });
+      assert.equal(s.tokenSource(), 'env/arg');
+      assert.equal(s.resolveGithubToken(), 'ctor-token');
+    }
+
+    // With no explicit token, borrowing host gh credentials is still allowed.
+    delete process.env.GITHUB_TOKEN;
+    delete process.env.GH_TOKEN;
+    {
+      const s = new Settings({ reposFile });
+      const source = s.tokenSource();
+      assert.ok(
+        ['gh_hosts_yml', 'gh_cli', 'none'].includes(source),
+        `unexpected token source without explicit token: ${source}`
+      );
+    }
+  } finally {
+    restore();
+  }
+});
+
 test('Settings resolves GitHub token from host gh hosts.yml without gh binary, falls back to env, and emits hint when missing', async () => {
   const tmpGh = await fsp.mkdtemp(path.join(os.tmpdir(), 'ggw-gh-yml-'));
   const prevGh = process.env.GH_TOKEN;
