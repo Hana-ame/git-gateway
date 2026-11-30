@@ -42,14 +42,18 @@ const TEST_TIMEOUT_MS = 300_000;
     description:
       '把黑名单缩回只拦 .github/（修复前的状态），.gitmodules 等间接执行面重新可写',
     file: 'src/config.js',
-    find: `  // Indirect CI-execution surface.
+    find: `  // Indirect CI-execution surface (root & nested).
   '.gitmodules',
   '.gitmodules/**',
+  '**/.gitmodules',
   '.git/hooks/**',
   '.git/config',
+  '**/.git/**',
   '.gitattributes',
+  '**/.gitattributes',
   '.lfsconfig',
-  '.lfsconfig/**',`,
+  '.lfsconfig/**',
+  '**/.lfsconfig',`,
     replace: ``,
     guardTest: 'patch blocklist covers indirect CI-execution surface',
   },
