@@ -1415,6 +1415,16 @@ test('GIT_OWNER single-instance namespace: owner isolation and /<GIT_OWNER> admi
         assert.equal(html.includes('owner-admin-secret'), false);
       }
 
+      // 2b) Namespace root without an HTML Accept header behaves like '/' (service descriptor),
+      //     so programmatic clients can probe /<GIT_OWNER> directly instead of hitting 404.
+      const ownerRootJson = await fetch(`${gwUrl}/Hana-ame`);
+      assert.equal(ownerRootJson.status, 200);
+      assert.match(ownerRootJson.headers.get('content-type') || '', /application\/json/);
+      const ownerRootBody = await ownerRootJson.json();
+      assert.equal(ownerRootBody.service, 'git-gateway');
+      assert.equal(ownerRootBody.git_owner, 'Hana-ame');
+      assert.match(JSON.stringify(ownerRootBody), /\/Hana-ame\/repos/);
+
       // 3) /<GIT_OWNER>/health and /health return updated local_storage description (not confused with repo name 'health')
       for (const hPath of ['/Hana-ame/health', '/health']) {
         const hRes = await fetch(`${gwUrl}${hPath}`);

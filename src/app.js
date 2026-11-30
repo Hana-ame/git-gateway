@@ -465,9 +465,10 @@ function createGatewayHandler(settings) {
       };
 
       // 1. System endpoints (root paths preserved for git.* subdomain & backward compatibility)
-      if (pathname === '/' && method === 'GET') {
+      // Service descriptor is shared by '/' and the single-instance namespace root '/<GIT_OWNER>'.
+      const buildServiceInfo = () => {
         const nsPrefix = settings.gitOwner ? `/${settings.gitOwner}` : '';
-        return sendJson(res, 200, {
+        return {
           service: 'git-gateway',
           version: VERSION,
           runtime: 'node',
@@ -494,7 +495,11 @@ function createGatewayHandler(settings) {
               ? `GET/PUT ${nsPrefix}/admin/<repo>/todo`
               : 'GET/PUT /admin/<repo_path>/todo',
           },
-        });
+        };
+      };
+
+      if (pathname === '/' && method === 'GET') {
+        return sendJson(res, 200, buildServiceInfo());
       }
 
       if (pathname === '/health' && method === 'GET') {
@@ -523,14 +528,18 @@ function createGatewayHandler(settings) {
           : true);
 
       if (isOwnerNamespaceMatch) {
-        if (
-          segs.length === 1 &&
-          method === 'GET' &&
+        const isHtmlRequest =
           !wantsJson(req, urlObj) &&
           String(req.headers.accept || '').toLowerCase().includes('text/html') &&
-          (settings.gitOwner || !Object.prototype.hasOwnProperty.call(settings.repoAliases, firstSeg))
-        ) {
+          (settings.gitOwner || !Object.prototype.hasOwnProperty.call(settings.repoAliases, firstSeg));
+
+        if (segs.length === 1 && method === 'GET' && isHtmlRequest) {
           return sendText(res, 200, renderAdminHtml(), 'text/html; charset=utf-8', ADMIN_SECURITY_HEADERS);
+        }
+        // Namespace root doubles as the service descriptor for programmatic clients,
+        // mirroring '/' so that /<GIT_OWNER> is a usable entry point on its own.
+        if (segs.length === 1 && method === 'GET' && settings.gitOwner) {
+          return sendJson(res, 200, buildServiceInfo());
         }
         if (segs.length === 2 && segs[1] === 'health') {
           if (method !== 'GET') return sendJson(res, 405, { ok: false, error: 'method not allowed' });
