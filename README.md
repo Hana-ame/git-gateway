@@ -98,6 +98,28 @@ node index.js
 | `GET` / `PUT` / `DELETE` | `/admin/<repo_path>/prompt` | 读写或删除单仓库专属引导说明 |
 | `GET` / `PUT` | `/admin/<repo_path>/todo` | 读写单仓库 TODO（支持 raw Markdown 或 JSON `{"content": "..."}`） |
 
+
+## 贡献者 Key 鉴权（按 Key 绑定 `nickname`，支持 JSON / 文本热重载）
+
+通过配置 `PATCH_KEYS_FILE`（推荐，修改文件自动热重载无需重启）或 `PATCH_KEYS` 环境变量，可限定仅持有效 Key 的贡献者调用 `POST /<repo_path>/patches`，并由服务端强制绑定 `nickname`（防止匿名刷 PR 与互相冒充）：
+
+* **JSON 文件**（参考 [`patch-keys.json.example`](patch-keys.json.example)，支持对象或数组格式）：
+  ```json
+  {
+    "alice": { "key": "sk_alice_xxx", "repos": ["Hana-ame/elyfn"] },
+    "bob": "sk_bob_yyy"
+  }
+  ```
+* **纯文本文件**（参考 [`patch-keys.txt.example`](patch-keys.txt.example)，每行 `<nickname>=<key> [repo1,repo2]`）：
+  ```text
+  alice=sk_alice_xxx Hana-ame/elyfn,Hana-ame/git-gateway
+  bob=sk_bob_yyy
+  ```
+* **行内环境变量**：`PATCH_KEYS="alice=sk_alice_xxx,bob=sk_bob_yyy"`。
+* **共享匿名密钥（可选，默认关闭）**：设置 `PATCH_API_KEY=<shared-key>` 即可开启最简共享模式（留空时不启用）；开启后 `/patches` 必须携带该 Key（`ADMIN_TOKEN` 同时放行），调用方可自行指定 `nickname`，且可与独立 Key 文件并存。
+* **强制闭环（Fail-Closed）**：设置 `PATCH_AUTH_REQUIRED=true` 后，若未加载到任何 Key，`/patches` 直接返回 `503` 拒绝放行（未配置 Key 且未开启该开关时保持原有公开兼容行为）。
+* **调用方式**：提交 Patch 时携带 `Authorization: Bearer <key>` 或 `X-Patch-Key: <key>`；省略 `nickname` 会自动使用 Key 绑定的昵称，传入不匹配的 `nickname` 返回 `403`，超出 Key 允许的 `repos` 范围同样返回 `403`。`/health` 的 `patch_auth` 字段会上报状态与 Key 数量（零密钥泄露）。
+
 ## 测试与验证
 
 ```bash

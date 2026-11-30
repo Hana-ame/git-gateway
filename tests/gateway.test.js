@@ -450,3 +450,277 @@ test('Settings resolves GitHub token from host gh hosts.yml without gh binary, f
     await fsp.rm(tmpGh, { recursive: true, force: true });
   }
 });
+
+
+test('Per-contributor Patch Key Auth: JSON/text hot-reload, inline PATCH_KEYS, nickname binding, repo scope & fail-closed', async () => {
+  const tmp = await fsp.mkdtemp(path.join(os.tmpdir(), 'ggw-keyauth-test-'));
+  const bareRepoA = path.join(tmp, 'upstream', 'org', 'repo-a.git');
+  const bareRepoB = path.join(tmp, 'upstream', 'org', 'repo-b.git');
+  const seedWork = path.join(tmp, 'seed');
+  const rulesFile = path.join(tmp, 'repos.txt');
+  const jsonKeysFile = path.join(tmp, 'patch-keys.json');
+  const txtKeysFile = path.join(tmp, 'patch-keys.txt');
+
+  // Seed two local bare repos
+  for (const bare of [bareRepoA, bareRepoB]) {
+    fs.mkdirSync(bare, { recursive: true });
+    execFileSync('git', ['init', '--bare', bare]);
+  }
+  execFileSync('git', ['init', seedWork]);
+  execFileSync('git', ['config', 'user.name', 'Seed'], { cwd: seedWork });
+  execFileSync('git', ['config', 'user.email', 'seed@example.com'], { cwd: seedWork });
+  fs.writeFileSync(path.join(seedWork, 'note.txt'), 'v1\n');
+  execFileSync('git', ['add', '.'], { cwd: seedWork });
+  execFileSync('git', ['commit', '-m', 'init'], { cwd: seedWork });
+  execFileSync('git', ['branch', '-M', 'main'], { cwd: seedWork });
+  execFileSync('git', ['remote', 'add', 'originA', bareRepoA], { cwd: seedWork });
+  execFileSync('git', ['remote', 'add', 'originB', bareRepoB], { cwd: seedWork });
+  execFileSync('git', ['push', 'originA', 'main'], { cwd: seedWork });
+  execFileSync('git', ['push', 'originB', 'main'], { cwd: seedWork });
+
+  // Build a clean valid unified diff
+  fs.writeFileSync(path.join(seedWork, 'note.txt'), 'v2\n');
+  const validPatch = execFileSync('git', ['diff'], { cwd: seedWork, encoding: 'utf-8' });
+  fs.writeFileSync(rulesFile, 'org/repo-a\norg/repo-b\n');
+
+  // 1) JSON key file with repo scope + hot-reload
+  fs.writeFileSync(
+    jsonKeysFile,
+    JSON.stringify({
+      alice: { key: 'sk_alice_secret', repos: ['org/repo-a'] },
+      bob: 'sk_bob_secret',
+    }, null, 2),
+  );
+
+  const settingsJson = new Settings({
+    githubWebBase: `file://${path.join(tmp, 'upstream')}`,
+    githubToken: 'ghp_dummy',
+    adminToken: 'admin-secret',
+    tempDir: path.join(tmp, 'temp-json'),
+    repoRulesFile: rulesFile,
+    patchKeysFile: jsonKeysFile,
+    useGhCli: false,
+  });
+  const srvJson = createGatewayServer(settingsJson);
+  const urlJson = await listenServer(srvJson);
+
+  try {
+    // /health reports patch_auth without leaking any secret keys
+    const healthText = await (await fetch(`${urlJson}/health`)).text();
+    const health = JSON.parse(healthText);
+    assert.equal(health.patch_auth.enabled, true);
+    assert.equal(health.patch_auth.keys_count, 2);
+    assert.equal(healthText.includes('sk_alice_secret'), false);
+    assert.equal(healthText.includes('sk_bob_secret'), false);
+
+    // Missing key -> 401
+    const noKey = await fetch(`${urlJson}/org/repo-a/patches?base_branch=main&create_pr=false`, {
+      method: 'POST',
+      body: validPatch,
+    });
+    assert.equal(noKey.status, 401);
+
+    // Wrong key -> 401
+    const badKey = await fetch(`${urlJson}/org/repo-a/patches?base_branch=main&create_pr=false`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer sk_wrong' },
+      body: validPatch,
+    });
+    assert.equal(badKey.status, 401);
+
+    // Impersonating another nickname -> 403
+    const spoof = await fetch(`${urlJson}/org/repo-a/patches?nickname=bob&base_branch=main&create_pr=false`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer sk_alice_secret' },
+      body: validPatch,
+    });
+    assert.equal(spoof.status, 403);
+    assert.equal((await spoof.json()).error, 'nickname mismatch');
+
+    // Out-of-scope repo for alice -> 403
+    const outOfScope = await fetch(`${urlJson}/org/repo-b/patches?base_branch=main&create_pr=false`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer sk_alice_secret' },
+      body: validPatch,
+    });
+    assert.equal(outOfScope.status, 403);
+    assert.equal((await outOfScope.json()).error, 'repo not allowed for contributor key');
+
+    // Valid key with omitted nickname -> auto-fills alice and pushes alice/main
+    const okAlice = await fetch(`${urlJson}/org/repo-a/patches?base_branch=main&create_pr=false`, {
+      method: 'POST',
+      headers: { 'X-Patch-Key': 'sk_alice_secret' },
+      body: validPatch,
+    });
+    assert.equal(okAlice.status, 200);
+    const okAliceJson = await okAlice.json();
+    assert.equal(okAliceJson.ok, true);
+    assert.equal(okAliceJson.nickname, 'alice');
+    assert.equal(okAliceJson.target_branch, 'alice/main');
+
+    // Hot-reload: revoke alice and add carol on disk without restart
+    await new Promise((r) => setTimeout(r, 20));
+    fs.writeFileSync(
+      jsonKeysFile,
+      JSON.stringify([{ nickname: 'carol', key: 'sk_carol_new' }], null, 2),
+    );
+    const revokedAlice = await fetch(`${urlJson}/org/repo-a/patches?base_branch=main&create_pr=false`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer sk_alice_secret' },
+      body: validPatch,
+    });
+    assert.equal(revokedAlice.status, 401);
+
+    const okCarol = await fetch(`${urlJson}/org/repo-b/patches`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer sk_carol_new',
+      },
+      body: JSON.stringify({
+        base_branch: 'main',
+        message: 'carol patch',
+        patch: validPatch,
+        create_pr: false,
+      }),
+    });
+    assert.equal(okCarol.status, 200);
+    assert.equal((await okCarol.json()).target_branch, 'carol/main');
+  } finally {
+    await closeServer(srvJson);
+  }
+
+  // 2) Plain text key file (nickname=key [repos])
+  fs.writeFileSync(txtKeysFile, '# contributors\ndave=sk_dave_txt org/repo-a\n');
+  const settingsTxt = new Settings({
+    githubWebBase: `file://${path.join(tmp, 'upstream')}`,
+    githubToken: 'ghp_dummy',
+    tempDir: path.join(tmp, 'temp-txt'),
+    repoRulesFile: rulesFile,
+    patchKeysFile: txtKeysFile,
+    useGhCli: false,
+  });
+  const srvTxt = createGatewayServer(settingsTxt);
+  const urlTxt = await listenServer(srvTxt);
+  try {
+    const okDave = await fetch(`${urlTxt}/org/repo-a/patches?base_branch=main&create_pr=false`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer sk_dave_txt' },
+      body: validPatch,
+    });
+    assert.equal(okDave.status, 200);
+    assert.equal((await okDave.json()).target_branch, 'dave/main');
+
+    const denyDaveB = await fetch(`${urlTxt}/org/repo-b/patches?base_branch=main&create_pr=false`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer sk_dave_txt' },
+      body: validPatch,
+    });
+    assert.equal(denyDaveB.status, 403);
+  } finally {
+    await closeServer(srvTxt);
+  }
+
+  // 3) Fail-closed when PATCH_AUTH_REQUIRED=true and no keys configured -> 503
+  const settingsClosed = new Settings({
+    githubWebBase: `file://${path.join(tmp, 'upstream')}`,
+    githubToken: 'ghp_dummy',
+    tempDir: path.join(tmp, 'temp-closed'),
+    repoRulesFile: rulesFile,
+    patchAuthRequired: true,
+    patchKeys: '',
+    useGhCli: false,
+  });
+  const srvClosed = createGatewayServer(settingsClosed);
+  const urlClosed = await listenServer(srvClosed);
+  try {
+    const res503 = await fetch(`${urlClosed}/org/repo-a/patches?base_branch=main&create_pr=false`, {
+      method: 'POST',
+      body: validPatch,
+    });
+    assert.equal(res503.status, 503);
+  } finally {
+    await closeServer(srvClosed);
+    await fsp.rm(tmp, { recursive: true, force: true });
+  }
+});
+
+
+test('Shared PATCH_API_KEY anonymous mode: requires key when set, allows ADMIN_TOKEN & caller-chosen nickname', async () => {
+  const tmp = await fsp.mkdtemp(path.join(os.tmpdir(), 'ggw-sharedkey-test-'));
+  const bareRepo = path.join(tmp, 'upstream', 'org', 'shared.git');
+  const seedWork = path.join(tmp, 'seed');
+  const rulesFile = path.join(tmp, 'repos.txt');
+
+  fs.mkdirSync(bareRepo, { recursive: true });
+  execFileSync('git', ['init', '--bare', bareRepo]);
+  execFileSync('git', ['init', seedWork]);
+  execFileSync('git', ['config', 'user.name', 'Seed'], { cwd: seedWork });
+  execFileSync('git', ['config', 'user.email', 'seed@example.com'], { cwd: seedWork });
+  fs.writeFileSync(path.join(seedWork, 'a.txt'), 'v1\n');
+  execFileSync('git', ['add', '.'], { cwd: seedWork });
+  execFileSync('git', ['commit', '-m', 'init'], { cwd: seedWork });
+  execFileSync('git', ['branch', '-M', 'main'], { cwd: seedWork });
+  execFileSync('git', ['remote', 'add', 'origin', bareRepo], { cwd: seedWork });
+  execFileSync('git', ['push', 'origin', 'main'], { cwd: seedWork });
+
+  fs.writeFileSync(path.join(seedWork, 'a.txt'), 'v2\n');
+  const validPatch = execFileSync('git', ['diff'], { cwd: seedWork, encoding: 'utf-8' });
+  fs.writeFileSync(rulesFile, 'org/shared\n');
+
+  const settings = new Settings({
+    githubWebBase: `file://${path.join(tmp, 'upstream')}`,
+    githubToken: 'ghp_dummy',
+    adminToken: 'admin-master-key',
+    patchApiKey: 'shared-anon-key',
+    tempDir: path.join(tmp, 'temp'),
+    repoRulesFile: rulesFile,
+    useGhCli: false,
+  });
+  const srv = createGatewayServer(settings);
+  const url = await listenServer(srv);
+
+  try {
+    const healthText = await (await fetch(`${url}/health`)).text();
+    const health = JSON.parse(healthText);
+    assert.equal(health.patch_auth.enabled, true);
+    assert.equal(health.patch_auth.shared_key_configured, true);
+    assert.equal(healthText.includes('shared-anon-key'), false);
+
+    // Missing key -> 401
+    const r401 = await fetch(`${url}/org/shared/patches?nickname=anon1&base_branch=main&create_pr=false`, {
+      method: 'POST',
+      body: validPatch,
+    });
+    assert.equal(r401.status, 401);
+
+    // Wrong key -> 401
+    const rBad = await fetch(`${url}/org/shared/patches?nickname=anon1&base_branch=main&create_pr=false`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer nope' },
+      body: validPatch,
+    });
+    assert.equal(rBad.status, 401);
+
+    // Shared key allows caller-chosen nickname (anonymous mode)
+    const rShared = await fetch(`${url}/org/shared/patches?nickname=anon1&base_branch=main&create_pr=false`, {
+      method: 'POST',
+      headers: { 'X-Patch-Key': 'shared-anon-key' },
+      body: validPatch,
+    });
+    assert.equal(rShared.status, 200);
+    assert.equal((await rShared.json()).target_branch, 'anon1/main');
+
+    // ADMIN_TOKEN also passes through
+    const rAdmin = await fetch(`${url}/org/shared/patches?nickname=maintainer&base_branch=main&create_pr=false`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer admin-master-key' },
+      body: validPatch,
+    });
+    assert.equal(rAdmin.status, 200);
+    assert.equal((await rAdmin.json()).target_branch, 'maintainer/main');
+  } finally {
+    await closeServer(srv);
+    await fsp.rm(tmp, { recursive: true, force: true });
+  }
+});

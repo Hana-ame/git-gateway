@@ -138,20 +138,31 @@ function createGatewayHandler(settings) {
   const gitEngine = new GitPatchEngine(settings);
 
   async function handlePatchSubmission(req, res, urlObj, owner, repo, repoBaseUrl) {
+    const patchAuth = settings.authenticatePatch(req, owner, repo);
+    if (!patchAuth.ok) {
+      return sendJson(res, patchAuth.status, {
+        ok: false,
+        status: 'failed',
+        repo: `${owner}/${repo}`,
+        error: patchAuth.error,
+        detail: patchAuth.detail,
+      });
+    }
+
     const rawBody = await readBoundedBody(req, settings.maxPatchBytes);
     if (rawBody === null) {
       return sendJson(res, 413, { ok: false, error: `patch exceeds limit (${settings.maxPatchBytes} bytes)` });
     }
 
     const ctype = String(req.headers['content-type'] || '').toLowerCase();
-    let sub;
+    let rawInput;
     try {
       if (ctype.includes('application/json')) {
-        sub = validatePatchSubmission(JSON.parse(rawBody.toString('utf-8')));
+        rawInput = JSON.parse(rawBody.toString('utf-8'));
       } else {
         const q = urlObj.searchParams;
         const createPrRaw = (q.get('create_pr') || 'true').toLowerCase();
-        sub = validatePatchSubmission({
+        rawInput = {
           nickname: q.get('nickname') || '',
           base_branch: q.get('base_branch') || settings.defaultBaseBranch,
           base_commit: q.get('base_commit') || null,
@@ -161,8 +172,29 @@ function createGatewayHandler(settings) {
           pr_body: q.get('pr_body') || null,
           create_pr: !['0', 'false', 'no'].includes(createPrRaw),
           patch_mode: q.get('patch_mode') || 'auto',
+        };
+      }
+    } catch (err) {
+      return sendJson(res, 400, { ok: false, status: 'failed', error: 'invalid submission', detail: err.message });
+    }
+
+    if (patchAuth.mode === 'key' && rawInput && typeof rawInput === 'object') {
+      const providedNick = String(rawInput.nickname || '').trim();
+      if (providedNick && providedNick.toLowerCase() !== patchAuth.nickname.toLowerCase()) {
+        return sendJson(res, 403, {
+          ok: false,
+          status: 'failed',
+          repo: `${owner}/${repo}`,
+          error: 'nickname mismatch',
+          detail: `nickname '${providedNick}' does not match key owner '${patchAuth.nickname}'`,
         });
       }
+      rawInput.nickname = patchAuth.nickname;
+    }
+
+    let sub;
+    try {
+      sub = validatePatchSubmission(rawInput);
     } catch (err) {
       return sendJson(res, 400, { ok: false, status: 'failed', error: 'invalid submission', detail: err.message });
     }
@@ -287,6 +319,7 @@ function createGatewayHandler(settings) {
           repo_aliases: settings.repoAliases,
           temp_dir: settings.tempDir,
           local_storage: 'git worktrees in OS temp dir (deleted per request)',
+          patch_auth: settings.patchAuthInfo(),
           content_store: store.info(),
         });
       }

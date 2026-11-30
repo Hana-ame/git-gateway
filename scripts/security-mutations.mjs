@@ -77,8 +77,46 @@ const TEST_TIMEOUT_MS = 300_000;
     replace: `  const raw = String('')`,
     guardTest: 'BLOCKED_PATCH_PATHS env is honoured',
   },
+  {
+    id: 'patch-key-auth-bypass',
+    security: 'Patch Key 鉴权被绕过（无 Key 也能提交）',
+    description:
+      '把缺少或错误 Key 时的拒绝分支改成直接放行，验证未授权提交必须被拦截',
+    file: 'src/patchAuth.js',
+    find: `    const token = PatchKeyStore.extractToken(req);
+    if (!token) {
+      return {
+        ok: false,
+        status: 401,
+        error: 'unauthorized',
+        detail: 'valid patch key required (Authorization: Bearer <key> or X-Patch-Key)',
+      };
+    }`,
+    replace: `    const token = PatchKeyStore.extractToken(req);
+    if (!token) {
+      return { ok: true, mode: 'open', nickname: null };
+    }`,
+    guardTest: 'Per-contributor Patch Key Auth',
+  },
+  {
+    id: 'patch-nickname-spoof-bypass',
+    security: '独立 Key 绑定的 nickname 可被冒充覆盖',
+    description:
+      '删掉 nickname 与 Key 归属不一致时的 403 拦截，验证冒充他人分支必须被测试抓住',
+    file: 'src/app.js',
+    find: `      if (providedNick && providedNick.toLowerCase() !== patchAuth.nickname.toLowerCase()) {
+        return sendJson(res, 403, {
+          ok: false,
+          status: 'failed',
+          repo: \`\${owner}/\${repo}\`,
+          error: 'nickname mismatch',
+          detail: \`nickname '\${providedNick}' does not match key owner '\${patchAuth.nickname}'\`,
+        });
+      }`,
+    replace: ``,
+    guardTest: 'Per-contributor Patch Key Auth',
+  },
 ];
-
 const RESULTS = [];
 /** 已修改文件的原始内容，用于任何情况下还原。 */
 const SNAPSHOTS = new Map();

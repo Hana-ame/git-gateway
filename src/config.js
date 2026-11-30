@@ -6,6 +6,7 @@ const os = require('os');
 const path = require('path');
 const posix = path.posix;
 const { execFileSync } = require('child_process');
+const { PatchKeyStore } = require('./patchAuth');
 
 // Paths a patch may never touch, enforced both before applying the patch and
 // again as a post-apply `git diff-tree` cross-check.
@@ -348,6 +349,20 @@ class Settings {
       inlineRules: this.inlineRules,
     });
 
+    this.patchApiKey = overrides.patchApiKey !== undefined ? overrides.patchApiKey : (process.env.PATCH_API_KEY || '');
+    this.patchKeysFile = overrides.patchKeysFile !== undefined
+      ? (overrides.patchKeysFile ? path.resolve(overrides.patchKeysFile) : null)
+      : (process.env.PATCH_KEYS_FILE ? path.resolve(process.env.PATCH_KEYS_FILE) : null);
+    this.patchKeys = overrides.patchKeys !== undefined ? overrides.patchKeys : (process.env.PATCH_KEYS || '');
+    this.patchAuthRequired = overrides.patchAuthRequired ?? parseBoolEnv('PATCH_AUTH_REQUIRED', false);
+    this._patchKeyStore = new PatchKeyStore({
+      keysFile: this.patchKeysFile,
+      inlineKeys: this.patchKeys,
+      sharedKey: this.patchApiKey,
+      adminToken: this.adminToken,
+      authRequired: this.patchAuthRequired,
+    });
+
     this._tokenResolved = false;
     this._cachedToken = '';
     this._tokenSource = 'none';
@@ -359,6 +374,14 @@ class Settings {
 
   isRepoAllowed(owner, repo) {
     return this._matcher.isAllowed(owner, repo);
+  }
+
+  authenticatePatch(req, owner, repo) {
+    return this._patchKeyStore.authenticate(req, owner, repo);
+  }
+
+  patchAuthInfo() {
+    return this._patchKeyStore.info();
   }
 
   resolveGithubToken() {
