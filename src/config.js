@@ -307,6 +307,10 @@ class Settings {
     this.githubApiBase = (overrides.githubApiBase ?? process.env.GITHUB_API_BASE ?? 'https://api.github.com').replace(/\/+$/, '');
 
     this.adminToken = overrides.adminToken ?? process.env.ADMIN_TOKEN ?? '';
+    const rawGitOwner = overrides.gitOwner !== undefined
+      ? overrides.gitOwner
+      : (process.env.GIT_OWNER ?? process.env.GIT_GATEWAY_OWNER ?? '');
+    this.gitOwner = String(rawGitOwner || '').trim();
     this.defaultBaseBranch = overrides.defaultBaseBranch ?? process.env.DEFAULT_BASE_BRANCH ?? 'main';
 
     const rawContentDir = overrides.contentDir !== undefined ? overrides.contentDir : (process.env.CONTENT_DIR || '');
@@ -314,6 +318,15 @@ class Settings {
 
     const rawTempDir = overrides.tempDir ?? process.env.TEMP_DIR ?? path.join(os.tmpdir(), 'git-gateway');
     this.tempDir = path.resolve(rawTempDir);
+
+    const rawCacheDir = (overrides.cacheDir !== undefined && overrides.cacheDir !== null && String(overrides.cacheDir).trim() !== '')
+      ? overrides.cacheDir
+      : (process.env.CACHE_DIR && process.env.CACHE_DIR.trim() !== ''
+        ? process.env.CACHE_DIR
+        : path.join(this.tempDir, 'bare-cache'));
+    this.cacheDir = path.resolve(rawCacheDir);
+    const rawMaxCachedRepos = overrides.maxCachedRepos ?? parseIntEnv('MAX_CACHED_REPOS', 50);
+    this.maxCachedRepos = Number.isFinite(rawMaxCachedRepos) && rawMaxCachedRepos >= 1 ? Math.floor(rawMaxCachedRepos) : 50;
 
     this.repoRulesFile = overrides.repoRulesFile !== undefined
       ? (overrides.repoRulesFile ? path.resolve(overrides.repoRulesFile) : null)
@@ -369,6 +382,12 @@ class Settings {
   }
 
   isRepoAllowed(owner, repo) {
+    if (!isValidRepoSegment(owner) || !isValidRepoSegment(repo)) {
+      return false;
+    }
+    if (this.gitOwner && owner.toLowerCase() !== this.gitOwner.toLowerCase()) {
+      return false;
+    }
     return this._matcher.isAllowed(owner, repo);
   }
 

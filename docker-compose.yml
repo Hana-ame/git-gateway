@@ -12,8 +12,13 @@ services:
       GATEWAY_HOST: "0.0.0.0"
       GATEWAY_PORT: "8000"
       REPO_RULES_FILE: "/app/repos.txt"
+      # 单实例唯一 Owner 命名空间（可选；设置后限制仅允许该 owner 并启用 /<GIT_OWNER>/*）
+      GIT_OWNER: "${GIT_OWNER:-}"
       # Admin 下发的 prompt/TODO 落盘目录（必须指向下面的命名卷，否则重启即丢）
       CONTENT_DIR: "/var/lib/git-gateway/content"
+      # Bare 仓库持久化缓存目录（落在命名卷中，跨请求复用对象库）
+      CACHE_DIR: "/var/lib/git-gateway/bare-cache"
+      MAX_CACHED_REPOS: "${MAX_CACHED_REPOS:-50}"
       GH_CONFIG_DIR: "/home/node/.config/gh"
     ports:
       - "${BIND_HOST:-127.0.0.1}:8000:8000"
@@ -27,7 +32,7 @@ services:
       #    注意：read_only 根文件系统下，这是唯一可写的数据目录
       - git-gateway-data:/var/lib/git-gateway
     tmpfs:
-      # Git 克隆与 Worktree 仍全部落在内存 tmpfs (/tmp)，请求结束即删
+      # 临时 Worktree 与 Patch 文件落在内存 tmpfs (/tmp)，请求结束即删；Bare 仓库缓存落在持久化卷
       - /tmp:rw,noexec,nosuid,size=512m
     read_only: true
     security_opt:

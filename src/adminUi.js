@@ -99,20 +99,26 @@ function renderAdminHtml() {
   </main>
   <script>
     const KEY_STORE = 'ggw_admin_token';
+    const BASE_PREFIX = (() => {
+      const p = String(window.location.pathname || '').replace(/\/+$/, '');
+      if (!p || p === '/admin') return '';
+      if (p.endsWith('/admin')) return p.slice(0, -'/admin'.length);
+      return p;
+    })();
     const $ = (id) => document.getElementById(id);
     const getToken = () => sessionStorage.getItem(KEY_STORE) || '';
     const authHeaders = () => ({ Authorization: 'Bearer ' + getToken() });
     const encodeRepoPath = (repoPath) => String(repoPath || '').split('/').map((seg) => encodeURIComponent(seg)).join('/');
 
     async function api(path, opts = {}) {
-      const res = await fetch(path, { ...opts, headers: { ...authHeaders(), ...(opts.headers || {}) } });
+      const res = await fetch(BASE_PREFIX + path, { ...opts, headers: { ...authHeaders(), ...(opts.headers || {}) } });
       const data = await res.json().catch(() => ({ ok: false, detail: 'HTTP ' + res.status }));
       if (!res.ok) throw new Error(data.detail || data.error || ('HTTP ' + res.status));
       return data;
     }
 
     async function loadHealthAndRepos() {
-      const h = await fetch('/health').then((r) => r.json()).catch(() => null);
+      const h = await fetch(BASE_PREFIX + '/health').then((r) => r.json()).catch(() => null);
       if (h) {
         $('healthInfo').textContent = '版本 ' + h.version + ' · 规则数 ' + h.repo_rules_count + ' · 凭据来源 ' + h.github_token_source + ' · 存储 ' + (h.content_store?.mode || '-');
         if (h.github_token_hint) {
@@ -122,7 +128,7 @@ function renderAdminHtml() {
           $('tokenWarn').style.display = 'none';
         }
       }
-      const repos = await fetch('/repos').then((r) => r.json()).catch(() => ({ repos: [] }));
+      const repos = await fetch(BASE_PREFIX + '/repos').then((r) => r.json()).catch(() => ({ repos: [] }));
       const sel = $('repoSelect');
       sel.innerHTML = '';
       for (const r of (repos.repos || [])) {

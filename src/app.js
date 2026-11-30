@@ -2,6 +2,7 @@
 'use strict';
 
 const http = require('http');
+const { isValidRepoSegment } = require('./config');
 const { ContentStore } = require('./store');
 const { GitHubClient, GitHubAPIError } = require('./githubClient');
 const { GitPatchEngine, PatchValidationError } = require('./gitOps');
@@ -191,7 +192,7 @@ function createGatewayHandler(settings) {
         const createPrRaw = (q.get('create_pr') || 'true').toLowerCase();
         rawInput = {
           nickname: q.get('nickname') || '',
-          base_branch: q.get('base_branch') || settings.defaultBaseBranch,
+          base_branch: q.get('base_branch') || '',
           base_commit: q.get('base_commit') || null,
           message: q.get('message') || req.headers['x-commit-message'] || 'agent patch',
           patch: rawBody.toString('utf-8'),
@@ -221,7 +222,7 @@ function createGatewayHandler(settings) {
 
     let sub;
     try {
-      sub = validatePatchSubmission(rawInput);
+      sub = validatePatchSubmission(rawInput, settings.defaultBaseBranch);
     } catch (err) {
       return sendJson(res, 400, { ok: false, status: 'failed', error: 'invalid submission', detail: err.message });
     }
@@ -231,6 +232,7 @@ function createGatewayHandler(settings) {
       result = await gitEngine.applyAndPush(owner, repo, {
         nickname: sub.nickname,
         baseBranch: sub.base_branch,
+        baseBranchExplicit: sub.base_branch_explicit,
         baseCommit: sub.base_commit,
         message: sub.message,
         patchText: sub.patch,
@@ -312,52 +314,24 @@ function createGatewayHandler(settings) {
       const method = (req.method || 'GET').toUpperCase();
       const base = inferBaseUrl(req, settings);
 
-      // 1. System endpoints
-      if (pathname === '/' && method === 'GET') {
-        return sendJson(res, 200, {
-          service: 'git-gateway',
-          version: VERSION,
-          runtime: 'node',
-          repo_rules_configured: Boolean(settings.repoRulesFile),
-          repo_rules_count: settings.activeRules().length,
-          repo_aliases: settings.repoAliases,
-          usage: {
-            list_repos: `GET ${base}/repos`,
-            agent_instructions: `GET ${base}/<repo_path>`,
-            todo_list: `GET ${base}/<repo_path>/todo`,
-            clone_proxy_readonly: `git clone ${base}/<repo_path>.git`,
-            submit_patch: `POST ${base}/<repo_path>/patches`,
-            list_prs: `GET ${base}/<repo_path>/prs?nickname=<nick>`,
-            pr_ci_status: `GET ${base}/<repo_path>/prs/<pr_number>/ci`,
-            pr_ci_error_logs: `GET ${base}/<repo_path>/prs/<pr_number>/logs`,
-          },
-          admin_endpoints: {
-            global_prompt: 'GET/PUT /admin/prompt',
-            repo_prompt: 'GET/PUT/DELETE /admin/<repo_path>/prompt',
-            repo_todo: 'GET/PUT /admin/<repo_path>/todo',
-          },
-        });
-      }
+      const sendHealth = () => sendJson(res, 200, {
+        ok: true,
+        version: VERSION,
+        runtime: 'node',
+        git_owner: settings.gitOwner || null,
+        github_token_configured: Boolean(settings.resolveGithubToken()),
+        github_token_source: settings.tokenSource(),
+        github_token_hint: settings.tokenHint(),
+        admin_token_configured: Boolean(settings.adminToken),
+        repo_rules_configured: Boolean(settings.repoRulesFile),
+        repo_rules_count: settings.activeRules().length,
+        repo_aliases: settings.repoAliases,
+        local_storage: 'persistent bare repo cache + ephemeral git worktrees',
+        patch_auth: settings.patchAuthInfo(),
+        content_store: store.info(),
+      });
 
-      if (pathname === '/health' && method === 'GET') {
-        return sendJson(res, 200, {
-          ok: true,
-          version: VERSION,
-          runtime: 'node',
-          github_token_configured: Boolean(settings.resolveGithubToken()),
-          github_token_source: settings.tokenSource(),
-          github_token_hint: settings.tokenHint(),
-          admin_token_configured: Boolean(settings.adminToken),
-          repo_rules_configured: Boolean(settings.repoRulesFile),
-          repo_rules_count: settings.activeRules().length,
-          repo_aliases: settings.repoAliases,
-          local_storage: 'git worktrees in OS temp dir (deleted per request)',
-          patch_auth: settings.patchAuthInfo(),
-          content_store: store.info(),
-        });
-      }
-
-      if (pathname === '/repos' && method === 'GET') {
+      const sendRepos = () => {
         const seen = new Map();
         for (const rawRule of settings.activeRules()) {
           const rule = rawRule.trim().replace(/^\/+|\/+$/g, '');
@@ -406,47 +380,53 @@ function createGatewayHandler(settings) {
           aliases: settings.repoAliases,
           rules_count: settings.activeRules().length,
         });
-      }
+      };
 
-      // 2. Admin endpoints (HTML UI on GET /admin or /admin/ with Accept: text/html)
-      if (
-        (pathname === '/admin' || pathname === '/admin/') &&
-        method === 'GET' &&
-        !wantsJson(req, urlObj) &&
-        String(req.headers.accept || '').toLowerCase().includes('text/html')
-      ) {
-        return sendText(res, 200, renderAdminHtml(), 'text/html; charset=utf-8', ADMIN_SECURITY_HEADERS);
-      }
-
-      if (pathname === '/admin/prompt') {
-        const auth = verifyAdmin(req, settings);
-        if (!auth.ok) return sendJson(res, auth.status, { ok: false, detail: auth.error });
-        if (method === 'GET') return sendJson(res, 200, { ok: true, ...store.getGlobalPrompt() });
-        if (method === 'PUT') {
-          const body = await readContentBody(req);
-          if (!body.ok) return sendJson(res, body.status, { ok: false, detail: body.error });
-          if (!body.content.trim()) return sendJson(res, 400, { ok: false, detail: 'prompt content cannot be empty' });
-          return sendJson(res, 200, { ok: true, ...store.setGlobalPrompt(body.content) });
+      const handleAdminRequest = async (adminSubpath, nsOwner) => {
+        if (adminSubpath === '') {
+          if (
+            method === 'GET' &&
+            !wantsJson(req, urlObj) &&
+            String(req.headers.accept || '').toLowerCase().includes('text/html')
+          ) {
+            return sendText(res, 200, renderAdminHtml(), 'text/html; charset=utf-8', ADMIN_SECURITY_HEADERS);
+          }
+          const auth = verifyAdmin(req, settings);
+          if (!auth.ok) return sendJson(res, auth.status, { ok: false, detail: auth.error });
+          return sendJson(res, 404, { ok: false, detail: 'admin path must end with /prompt or /todo' });
         }
-        return sendJson(res, 405, { ok: false, detail: 'method not allowed' });
-      }
 
-      if (pathname.startsWith('/admin/')) {
+        if (adminSubpath === 'prompt') {
+          const auth = verifyAdmin(req, settings);
+          if (!auth.ok) return sendJson(res, auth.status, { ok: false, detail: auth.error });
+          if (method === 'GET') return sendJson(res, 200, { ok: true, ...store.getGlobalPrompt() });
+          if (method === 'PUT') {
+            const body = await readContentBody(req);
+            if (!body.ok) return sendJson(res, body.status, { ok: false, detail: body.error });
+            if (!body.content.trim()) return sendJson(res, 400, { ok: false, detail: 'prompt content cannot be empty' });
+            return sendJson(res, 200, { ok: true, ...store.setGlobalPrompt(body.content) });
+          }
+          return sendJson(res, 405, { ok: false, detail: 'method not allowed' });
+        }
+
         const auth = verifyAdmin(req, settings);
         if (!auth.ok) return sendJson(res, auth.status, { ok: false, detail: auth.error });
-        const subpath = pathname.slice('/admin/'.length).replace(/^\/+|\/+$/g, '');
         let rawRepo;
         let kind;
-        if (subpath.endsWith('/prompt')) {
-          rawRepo = subpath.slice(0, -'/prompt'.length);
+        if (adminSubpath.endsWith('/prompt')) {
+          rawRepo = adminSubpath.slice(0, -'/prompt'.length);
           kind = 'prompt';
-        } else if (subpath.endsWith('/todo')) {
-          rawRepo = subpath.slice(0, -'/todo'.length);
+        } else if (adminSubpath.endsWith('/todo')) {
+          rawRepo = adminSubpath.slice(0, -'/todo'.length);
           kind = 'todo';
         } else {
           return sendJson(res, 404, { ok: false, detail: 'admin path must end with /prompt or /todo' });
         }
-        const resolved = settings.resolveRepoPath(rawRepo);
+
+        let resolved = settings.resolveRepoPath(rawRepo);
+        if (!resolved && nsOwner && !rawRepo.includes('/') && isValidRepoSegment(rawRepo)) {
+          resolved = settings.resolveRepoPath(`${nsOwner}/${rawRepo}`);
+        }
         if (!resolved) return sendJson(res, 400, { ok: false, detail: `invalid repo path: '${rawRepo}'` });
         const { repoPath, owner, repo } = resolved;
         if (!settings.isRepoAllowed(owner, repo)) {
@@ -482,6 +462,88 @@ function createGatewayHandler(settings) {
           return sendJson(res, 200, { ok: true, repo: `${owner}/${repo}`, repo_path: repoPath, ...store.setTodo(owner, repo, body.content) });
         }
         return sendJson(res, 405, { ok: false, detail: 'method not allowed' });
+      };
+
+      // 1. System endpoints (root paths preserved for git.* subdomain & backward compatibility)
+      if (pathname === '/' && method === 'GET') {
+        const nsPrefix = settings.gitOwner ? `/${settings.gitOwner}` : '';
+        return sendJson(res, 200, {
+          service: 'git-gateway',
+          version: VERSION,
+          runtime: 'node',
+          git_owner: settings.gitOwner || null,
+          repo_rules_configured: Boolean(settings.repoRulesFile),
+          repo_rules_count: settings.activeRules().length,
+          repo_aliases: settings.repoAliases,
+          usage: {
+            list_repos: `GET ${base}${nsPrefix}/repos`,
+            agent_instructions: `GET ${base}/<repo_path>`,
+            todo_list: `GET ${base}/<repo_path>/todo`,
+            clone_proxy_readonly: `git clone ${base}/<repo_path>.git`,
+            submit_patch: `POST ${base}/<repo_path>/patches`,
+            list_prs: `GET ${base}/<repo_path>/prs?nickname=<nick>`,
+            pr_ci_status: `GET ${base}/<repo_path>/prs/<pr_number>/ci`,
+            pr_ci_error_logs: `GET ${base}/<repo_path>/prs/<pr_number>/logs`,
+          },
+          admin_endpoints: {
+            global_prompt: `GET/PUT ${nsPrefix}/admin/prompt`,
+            repo_prompt: settings.gitOwner
+              ? `GET/PUT/DELETE ${nsPrefix}/admin/<repo>/prompt`
+              : 'GET/PUT/DELETE /admin/<repo_path>/prompt',
+            repo_todo: settings.gitOwner
+              ? `GET/PUT ${nsPrefix}/admin/<repo>/todo`
+              : 'GET/PUT /admin/<repo_path>/todo',
+          },
+        });
+      }
+
+      if (pathname === '/health' && method === 'GET') {
+        return sendHealth();
+      }
+
+      if (pathname === '/repos' && method === 'GET') {
+        return sendRepos();
+      }
+
+      // 2. Root Admin endpoints (/admin, /admin/, /admin/prompt, /admin/<repo_path>/prompt|todo)
+      if (pathname === '/admin' || pathname === '/admin/' || pathname.startsWith('/admin/')) {
+        const adminSubpath = pathname.replace(/^\/admin\/?/, '').replace(/^\/+|\/+$/g, '');
+        return await handleAdminRequest(adminSubpath, null);
+      }
+
+      // 2b. Single-instance owner namespace endpoints (/<owner>, /<owner>/health, /<owner>/repos, /<owner>/admin/*)
+      // Matched BEFORE the unified repository dispatcher so health/repos/admin are never confused with repo names.
+      const trimmedPath = pathname.replace(/^\/+|\/+$/g, '');
+      const segs = trimmedPath ? trimmedPath.split('/') : [];
+      const firstSeg = segs[0] || '';
+      const isOwnerNamespaceMatch =
+        isValidRepoSegment(firstSeg) &&
+        (settings.gitOwner
+          ? firstSeg.toLowerCase() === settings.gitOwner.toLowerCase()
+          : true);
+
+      if (isOwnerNamespaceMatch) {
+        if (
+          segs.length === 1 &&
+          method === 'GET' &&
+          !wantsJson(req, urlObj) &&
+          String(req.headers.accept || '').toLowerCase().includes('text/html') &&
+          (settings.gitOwner || !Object.prototype.hasOwnProperty.call(settings.repoAliases, firstSeg))
+        ) {
+          return sendText(res, 200, renderAdminHtml(), 'text/html; charset=utf-8', ADMIN_SECURITY_HEADERS);
+        }
+        if (segs.length === 2 && segs[1] === 'health') {
+          if (method !== 'GET') return sendJson(res, 405, { ok: false, error: 'method not allowed' });
+          return sendHealth();
+        }
+        if (segs.length === 2 && segs[1] === 'repos') {
+          if (method !== 'GET') return sendJson(res, 405, { ok: false, error: 'method not allowed' });
+          return sendRepos();
+        }
+        if (segs.length >= 2 && segs[1] === 'admin') {
+          const adminSubpath = segs.slice(2).join('/');
+          return await handleAdminRequest(adminSubpath, firstSeg);
+        }
       }
 
       // 3. Unified repository dispatcher

@@ -1,11 +1,12 @@
-// src/gitOps.js — Ephemeral Git patch-application engine with double-layer CI poisoning protection
+// src/gitOps.js — Persistent bare-cache + ephemeral worktree Git patch-application engine with double-layer CI poisoning protection
 'use strict';
 
+const crypto = require('crypto');
 const fs = require('fs');
 const fsp = fs.promises;
 const path = require('path');
-const { execFile } = require('child_process');
-const { COMMIT_SHA_RE, buildAgentBranch } = require('./models');
+const { execFile, execFileSync } = require('child_process');
+const { COMMIT_SHA_RE, buildAgentBranch, validateBranchName, validateNickname } = require('./models');
 
 const DIFF_GIT_RE = /^diff --git (?:"?a\/(.+?)"?) (?:"?b\/(.+?)"?)$/;
 const PLUS_FILE_RE = /^\+\+\+ (?:"?(?:b\/)?(.+?)"?)$/;
@@ -150,20 +151,45 @@ class GitPatchEngine {
   constructor(settings) {
     this.settings = settings;
     this.workDir = path.join(settings.tempDir, 'work');
+    this.cacheDir = path.resolve(settings.cacheDir || path.join(settings.tempDir, 'bare-cache'));
     fs.mkdirSync(this.workDir, { recursive: true });
-    this._cleanupStaleWorkDirs();
+    fs.mkdirSync(this.cacheDir, { recursive: true });
     this._repoChains = new Map();
+    this._activeCacheDirs = new Map();
+    this._cleanupStaleWorkDirs();
   }
 
   _cleanupStaleWorkDirs() {
     try {
       for (const entry of fs.readdirSync(this.workDir)) {
-        if (entry.startsWith('ggw-req-')) {
+        if (entry.startsWith('ggw-req-') || entry.startsWith('ggw-wt-')) {
           fs.rmSync(path.join(this.workDir, entry), { recursive: true, force: true });
         }
       }
     } catch {
       // ignore cleanup errors on startup
+    }
+
+    try {
+      const entries = fs.readdirSync(this.cacheDir, { withFileTypes: true });
+      const pruneTimeout = Math.min((this.settings.gitTimeoutSeconds || 120) * 1000, 10000);
+      for (const entry of entries) {
+        if (!entry.isDirectory() || !entry.name.endsWith('.git')) continue;
+        const bareDir = path.join(this.cacheDir, entry.name);
+        if (!fs.existsSync(path.join(bareDir, 'HEAD'))) continue;
+        try {
+          execFileSync('git', ['worktree', 'prune'], {
+            cwd: bareDir,
+            env: this._gitEnv({ withAuth: false }),
+            timeout: pruneTimeout,
+            stdio: 'ignore',
+          });
+        } catch {
+          // ignore individual prune errors on startup
+        }
+      }
+    } catch {
+      // ignore cache dir scan errors on startup
     }
   }
 
@@ -180,6 +206,120 @@ class GitPatchEngine {
       if (this._repoChains.get(key) === next) this._repoChains.delete(key);
     }).catch(() => {});
     return next;
+  }
+
+  _acquireCacheDir(bareDir) {
+    const resolved = path.resolve(bareDir);
+    this._activeCacheDirs.set(resolved, (this._activeCacheDirs.get(resolved) || 0) + 1);
+    return resolved;
+  }
+
+  _releaseCacheDir(bareDir) {
+    const resolved = path.resolve(bareDir);
+    const cur = this._activeCacheDirs.get(resolved) || 0;
+    if (cur <= 1) {
+      this._activeCacheDirs.delete(resolved);
+    } else {
+      this._activeCacheDirs.set(resolved, cur - 1);
+    }
+  }
+
+  _bareCachePath(owner, repo) {
+    const normalizedKey = `${String(owner).toLowerCase()}/${String(repo).toLowerCase()}`;
+    const hash = crypto.createHash('sha256').update(normalizedKey, 'utf-8').digest('hex').slice(0, 8);
+    const safeOwner = String(owner).toLowerCase().replace(/[^a-z0-9._-]/g, '_');
+    const safeRepo = String(repo).toLowerCase().replace(/[^a-z0-9._-]/g, '_');
+    const cacheRoot = path.resolve(this.cacheDir);
+    const target = path.resolve(cacheRoot, `${safeOwner}__${safeRepo}__${hash}.git`);
+    const rel = path.relative(cacheRoot, target);
+    if (!rel || rel.startsWith('..') || path.isAbsolute(rel) || rel.includes(path.sep)) {
+      throw new PatchValidationError(400, 'invalid repository cache path', 'resolved cache path escapes cache directory');
+    }
+    return target;
+  }
+
+  _isTransientOrAuthFetchError(fetchRes) {
+    if (!fetchRes) return false;
+    if (fetchRes.code === -1) return true;
+    const out = String(fetchRes.output || '').toLowerCase();
+    if (
+      /(?:not a git repository|corrupt|bad object|loose object|bad config|missing object|unable to read (?:sha1|tree)|invalid object|packfile.*(?:corrupt|invalid)|broken link)/.test(out)
+      && !out.includes('does not appear to be a git repository')
+    ) {
+      return false;
+    }
+    return /(?:could not resolve host|failed to connect|connection (?:timed out|refused|reset|closed)|network is unreachable|unable to access|the requested url returned error|authentication failed|could not read username|invalid username or password|permission denied|repository not found|does not appear to be a git repository|could not read from remote repository|rate limit|too many requests|timed out|ssl|tls|gnutls|rpc failed|early eof|unexpected disconnect|transfer closed|http\/?\d?\s*(?:401|403|404|429|500|502|503|504))/.test(out);
+  }
+
+  async _evictOldBareCaches() {
+    const maxRepos = Math.max(1, Number(this.settings.maxCachedRepos) || 50);
+    let entries;
+    try {
+      entries = await fsp.readdir(this.cacheDir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    const bareDirs = entries.filter((e) => e.isDirectory() && e.name.endsWith('.git'));
+    if (bareDirs.length <= maxRepos) return;
+
+    const stats = [];
+    for (const d of bareDirs) {
+      const full = path.resolve(this.cacheDir, d.name);
+      if ((this._activeCacheDirs.get(full) || 0) > 0) continue;
+      const stampPath = path.join(full, '.ggw-last-used');
+      let mtimeMs = 0;
+      try {
+        mtimeMs = (await fsp.stat(stampPath)).mtimeMs;
+      } catch {
+        try {
+          mtimeMs = (await fsp.stat(full)).mtimeMs;
+        } catch {
+          mtimeMs = 0;
+        }
+      }
+      stats.push({ full, mtimeMs });
+    }
+
+    const excess = bareDirs.length - maxRepos;
+    if (excess <= 0 || stats.length === 0) return;
+    stats.sort((a, b) => a.mtimeMs - b.mtimeMs);
+    const toRemove = stats.slice(0, Math.min(excess, stats.length));
+    for (const item of toRemove) {
+      if ((this._activeCacheDirs.get(item.full) || 0) > 0) continue;
+      await fsp.rm(item.full, { recursive: true, force: true }).catch(() => {});
+    }
+  }
+
+  async _ensureBareRepo(owner, repo) {
+    const bareDir = this._bareCachePath(owner, repo);
+    const remoteUrl = this._remoteUrl(owner, repo);
+    const headFile = path.join(bareDir, 'HEAD');
+
+    if (fs.existsSync(headFile)) {
+      await this._runGit(['remote', 'set-url', 'origin', remoteUrl], { cwd: bareDir });
+      const fetchRes = await this._runGit(
+        ['fetch', '--prune', 'origin', '+refs/heads/*:refs/heads/*'],
+        { cwd: bareDir, withAuth: true }
+      );
+      if (fetchRes.code === 0) {
+        await fsp.writeFile(path.join(bareDir, '.ggw-last-used'), String(Date.now()), 'utf-8').catch(() => {});
+        await this._evictOldBareCaches();
+        return bareDir;
+      }
+      if (this._isTransientOrAuthFetchError(fetchRes)) {
+        throw new PatchValidationError(502, 'upstream fetch failed', this._sanitizeError(fetchRes.output));
+      }
+      await fsp.rm(bareDir, { recursive: true, force: true }).catch(() => {});
+    }
+
+    const cloneRes = await this._runGit(['clone', '--bare', '--', remoteUrl, bareDir], { withAuth: true });
+    if (cloneRes.code !== 0) {
+      await fsp.rm(bareDir, { recursive: true, force: true }).catch(() => {});
+      throw new PatchValidationError(502, 'upstream clone failed', this._sanitizeError(cloneRes.output));
+    }
+    await fsp.writeFile(path.join(bareDir, '.ggw-last-used'), String(Date.now()), 'utf-8').catch(() => {});
+    await this._evictOldBareCaches();
+    return bareDir;
   }
 
   _remoteUrl(owner, repo) {
@@ -247,6 +387,50 @@ class GitPatchEngine {
       cwd: repoDir,
     });
     return code === 0 && output.trim() ? output.trim() : null;
+  }
+
+  async _resolveBaseBranch(bareDir, owner, repo, requestedBranch, { allowFallback = false } = {}) {
+    const tryBranch = async (branchName) => {
+      if (!branchName) return null;
+      const sha =
+        (await this._refSha(bareDir, `refs/heads/${branchName}`)) ||
+        (await this._refSha(bareDir, `refs/remotes/origin/${branchName}`));
+      return sha ? { branch: branchName, sha } : null;
+    };
+
+    const direct = await tryBranch(requestedBranch);
+    if (direct) return direct;
+
+    if (allowFallback) {
+      // 1. Inspect bare repo HEAD symbolic ref (remote default branch)
+      const headSym = await this._runGit(['symbolic-ref', '--short', 'HEAD'], { cwd: bareDir });
+      if (headSym.code === 0) {
+        const headBranch = headSym.output.trim().replace(/^refs\/heads\//, '');
+        if (headBranch && headBranch !== requestedBranch) {
+          const hit = await tryBranch(headBranch);
+          if (hit) return hit;
+        }
+      }
+
+      // 2. Fallback to common default branch names
+      for (const cand of ['main', 'master']) {
+        if (cand === requestedBranch) continue;
+        const hit = await tryBranch(cand);
+        if (hit) return hit;
+      }
+
+      // 3. Last resort: first available local head in bare repo
+      const headsRes = await this._runGit(['for-each-ref', '--format=%(refname:short)', 'refs/heads'], { cwd: bareDir });
+      if (headsRes.code === 0) {
+        const firstHead = headsRes.output.split(/\r?\n/).map((s) => s.trim()).find(Boolean);
+        if (firstHead) {
+          const hit = await tryBranch(firstHead);
+          if (hit) return hit;
+        }
+      }
+    }
+
+    throw new PatchValidationError(400, 'base_branch not found', `branch '${requestedBranch}' does not exist on ${owner}/${repo}`);
   }
 
   async _tryApply(workdir, patchFile, useThreeWay = false) {
@@ -325,7 +509,7 @@ class GitPatchEngine {
     }
   }
 
-  async applyAndPush(owner, repo, { nickname, baseBranch, baseCommit, message, patchText, patchMode = 'auto' }) {
+  async applyAndPush(owner, repo, { nickname, baseBranch, baseBranchExplicit = false, baseCommit, message, patchText, patchMode = 'auto' }) {
     const t0 = Date.now();
 
     // 1. Fast-fail pre-apply security check (paths, symlinks, gitlinks)
@@ -350,30 +534,34 @@ class GitPatchEngine {
       );
     }
 
-    const targetBranch = buildAgentBranch(nickname, baseBranch);
+    const validNick = validateNickname(nickname);
+    const requestedBranch = baseBranch !== undefined && baseBranch !== null && String(baseBranch).trim() !== ''
+      ? validateBranchName(baseBranch)
+      : validateBranchName(this.settings.defaultBaseBranch || 'main');
+    const allowBranchFallback = !baseBranchExplicit;
     const detectedBase = baseCommit || detectBaseCommit(patchText);
 
     return this._withRepoLock(owner, repo, async () => {
       await fsp.mkdir(this.workDir, { recursive: true });
-      const tmpRoot = await fsp.mkdtemp(path.join(this.workDir, 'ggw-req-'));
-      const bareDir = path.join(tmpRoot, 'bare.git');
-      const workdir = path.join(tmpRoot, 'wt');
-      const patchFile = path.join(tmpRoot, 'submit.patch');
+      await fsp.mkdir(this.cacheDir, { recursive: true });
+      const expectedBareDir = this._bareCachePath(owner, repo);
+      this._acquireCacheDir(expectedBareDir);
+      let bareDir = null;
+      let tmpRoot = null;
+      let workdir = null;
 
       try {
-        const cloneRes = await this._runGit(['clone', '--bare', '--', this._remoteUrl(owner, repo), bareDir], {
-          withAuth: true,
-        });
-        if (cloneRes.code !== 0) {
-          throw new PatchValidationError(502, 'upstream clone failed', this._sanitizeError(cloneRes.output));
-        }
+        bareDir = await this._ensureBareRepo(owner, repo);
+        tmpRoot = await fsp.mkdtemp(path.join(this.workDir, 'ggw-wt-'));
+        workdir = path.join(tmpRoot, 'wt');
+        const patchFile = path.join(tmpRoot, 'submit.patch');
 
-        const baseBranchSha =
-          (await this._refSha(bareDir, `refs/heads/${baseBranch}`)) ||
-          (await this._refSha(bareDir, `refs/remotes/origin/${baseBranch}`));
-        if (!baseBranchSha) {
-          throw new PatchValidationError(400, 'base_branch not found', `branch '${baseBranch}' does not exist on ${owner}/${repo}`);
-        }
+        const resolvedBaseInfo = await this._resolveBaseBranch(bareDir, owner, repo, requestedBranch, {
+          allowFallback: allowBranchFallback,
+        });
+        const effectiveBaseBranch = resolvedBaseInfo.branch;
+        const baseBranchSha = resolvedBaseInfo.sha;
+        const targetBranch = buildAgentBranch(validNick, effectiveBaseBranch);
 
         const existingTargetSha =
           (await this._refSha(bareDir, `refs/heads/${targetBranch}`)) ||
@@ -456,7 +644,7 @@ class GitPatchEngine {
           return {
             status: 'noop',
             target_branch: targetBranch,
-            base_branch: baseBranch,
+            base_branch: effectiveBaseBranch,
             base_commit: resolvedBaseSha,
             commit_sha: parentSha,
             commit_short: parentSha.slice(0, 7),
@@ -464,7 +652,7 @@ class GitPatchEngine {
           };
         }
 
-        let commitMsg = `${message.trim()}\n\nSubmitted-by: ${nickname}\nBase-branch: ${baseBranch}\nBase-commit: ${resolvedBaseSha}\n`;
+        let commitMsg = `${message.trim()}\n\nSubmitted-by: ${validNick}\nBase-branch: ${effectiveBaseBranch}\nBase-commit: ${resolvedBaseSha}\n`;
         if (existingTargetSha && !appliedOnExisting) {
           commitMsg += 'Patch-mode: cumulative-snapshot\n';
         }
@@ -496,14 +684,21 @@ class GitPatchEngine {
         return {
           status: 'pushed',
           target_branch: targetBranch,
-          base_branch: baseBranch,
+          base_branch: effectiveBaseBranch,
           base_commit: resolvedBaseSha,
           commit_sha: newSha,
           commit_short: newSha.slice(0, 7),
           elapsed_ms: Date.now() - t0,
         };
       } finally {
-        await fsp.rm(tmpRoot, { recursive: true, force: true }).catch(() => {});
+        if (bareDir && workdir) {
+          await this._runGit(['worktree', 'remove', '--force', '--', workdir], { cwd: bareDir }).catch(() => {});
+          await this._runGit(['worktree', 'prune'], { cwd: bareDir }).catch(() => {});
+        }
+        if (tmpRoot) {
+          await fsp.rm(tmpRoot, { recursive: true, force: true }).catch(() => {});
+        }
+        this._releaseCacheDir(expectedBareDir);
       }
     });
   }

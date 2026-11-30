@@ -58,12 +58,18 @@ function buildAgentBranch(nickname, originalBranch) {
   return `${nick}/${orig}`;
 }
 
-function validatePatchSubmission(input) {
+function validatePatchSubmission(input, defaultBaseBranch = 'main') {
   if (!input || typeof input !== 'object' || Array.isArray(input)) {
     throw new Error('submission payload must be an object');
   }
   const nickname = validateNickname(input.nickname);
-  const base_branch = validateBranchName(input.base_branch);
+  const rawBaseBranch = input.base_branch !== undefined && input.base_branch !== null
+    ? String(input.base_branch).trim()
+    : '';
+  const base_branch_explicit = Boolean(rawBaseBranch);
+  const base_branch = rawBaseBranch
+    ? validateBranchName(rawBaseBranch)
+    : validateBranchName(defaultBaseBranch || 'main');
 
   let base_commit = null;
   if (input.base_commit !== undefined && input.base_commit !== null && String(input.base_commit).trim()) {
@@ -74,8 +80,8 @@ function validatePatchSubmission(input) {
     base_commit = sha;
   }
 
-  const message = String(input.message || '').trim();
-  if (!message || message.length > 2000) {
+  const message = String(input.message || '').trim() || 'agent patch';
+  if (message.length > 2000) {
     throw new Error('message must be 1-2000 chars');
   }
 
@@ -95,6 +101,7 @@ function validatePatchSubmission(input) {
   return {
     nickname,
     base_branch,
+    base_branch_explicit,
     base_commit,
     message,
     patch,
