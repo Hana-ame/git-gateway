@@ -724,3 +724,358 @@ test('Shared PATCH_API_KEY anonymous mode: requires key when set, allows ADMIN_T
     await fsp.rm(tmp, { recursive: true, force: true });
   }
 });
+
+
+test('P0-1: owner/repo strict regex validation and non-crossing wildcard matching', () => {
+  const { RepoRuleMatcher, isValidRepoSegment, fnmatchCase } = require('../src/config');
+
+  // Valid segments
+  assert.equal(isValidRepoSegment('alice'), true);
+  assert.equal(isValidRepoSegment('my-org_1.2'), true);
+
+  // Invalid segments: ., .., ?, #, @, control chars, leading punctuation
+  for (const bad of ['', '.', '..', '.hidden', '-bad', 'a?b', 'a#b', 'a@b', 'a\nb', 'a\x00b', 'a/b', 'a'.repeat(101)]) {
+    assert.equal(isValidRepoSegment(bad), false, `should reject segment: ${JSON.stringify(bad)}`);
+  }
+
+  // fnmatchCase: * must NOT cross /
+  assert.equal(fnmatchCase('alice/demo', 'alice/*'), true);
+  assert.equal(fnmatchCase('alice/demo/extra', 'alice/*'), false);
+  assert.equal(fnmatchCase('alice/demo/extra', 'alice/**'), true);
+
+  // RepoRuleMatcher & Settings path resolvers reject invalid owner/repo
+  const matcher = new RepoRuleMatcher({ inlineRules: ['*/*'] });
+  assert.equal(matcher.isAllowed('alice', 'demo'), true);
+  assert.equal(matcher.isAllowed('..', 'demo'), false);
+  assert.equal(matcher.isAllowed('alice', 'demo?foo=1'), false);
+  assert.equal(matcher.isAllowed('alice@evil', 'demo'), false);
+
+  const s = new Settings({ inlineRules: ['*/*'], useGhCli: false });
+  assert.equal(s.resolveRepoPath('../secret'), null);
+  assert.equal(s.resolveRepoPath('alice/demo#frag'), null);
+  assert.equal(s.splitRepoAndSuffix('alice/..'), null);
+  assert.equal(s.splitRepoAndSuffix('alice@evil/demo/todo'), null);
+});
+
+test('P0-2: nested & case-insensitive blocked paths and gitlink (160000) rejection', async () => {
+  const { GitPatchEngine } = require('../src/gitOps');
+  const tmp = await fsp.mkdtemp(path.join(os.tmpdir(), 'ggw-p02-test-'));
+
+  try {
+    const s = new Settings({ tempDir: path.join(tmp, 'temp'), useGhCli: false });
+
+    // Nested indirect CI surfaces & case-insensitive matching
+    for (const p of [
+      'sub/.gitattributes',
+      'a/b/.gitmodules',
+      'nested/.lfsconfig',
+      'vendor/.git/config',
+      'vendor/.git/hooks/pre-commit',
+      '.GitHub/Workflows/CI.yml',
+      '.GITMODULES',
+      'SUB/.GitAttributes',
+      'a/.GIT/HEAD',
+    ]) {
+      assert.equal(s.isPatchPathBlocked(p), true, `${p} must be blocked`);
+    }
+
+    // Gitlink (160000) patch rejected with 403
+    const engine = new GitPatchEngine(s);
+    const gitlinkPatch = [
+      'diff --git a/submod b/submod',
+      'new file mode 160000',
+      'index 0000000..1234567',
+      '--- /dev/null',
+      '+++ b/submod',
+      '@@ -0,0 +1 @@',
+      '+Subproject commit 1234567890abcdef1234567890abcdef12345678',
+      '',
+    ].join('\n');
+
+    await assert.rejects(
+      () => engine.applyAndPush('alice', 'demo', {
+        nickname: 'bot1',
+        baseBranch: 'main',
+        message: 'add submod',
+        patchText: gitlinkPatch,
+      }),
+      (err) => err.statusCode === 403 && /gitlink/i.test(err.error)
+    );
+  } finally {
+    await fsp.rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test('P0-3 & P2-1: PatchKeyStore fail-closed on reload failure, inline parse error, and trailing # comments', async () => {
+  const { PatchKeyStore, parseInlinePatchKeys, parsePatchKeysText, safeTokenEqual } = require('../src/patchAuth');
+  const tmp = await fsp.mkdtemp(path.join(os.tmpdir(), 'ggw-p03-test-'));
+  const keysFile = path.join(tmp, 'keys.json');
+  const missingFile = path.join(tmp, 'does-not-exist.json');
+
+  try {
+    // Inline PATCH_KEYS parse failure must throw
+    assert.throws(() => parseInlinePatchKeys('{bad json'), /failed to parse inline PATCH_KEYS JSON/);
+    assert.throws(() => parseInlinePatchKeys('invalid_entry_no_sep'), /invalid inline PATCH_KEYS/);
+
+    // Trailing # comment parsing in text format
+    const parsedTxt = parsePatchKeysText('alice=sk_aaa org/repo1,org/repo2 # trailing comment\nbob=sk_bbb # only comment\n');
+    assert.equal(parsedTxt.length, 2);
+    assert.deepEqual(parsedTxt[0].repos, ['org/repo1', 'org/repo2']);
+    assert.deepEqual(parsedTxt[1].repos, []);
+
+    // SHA-256 safeTokenEqual handles equal, unequal, and differing lengths
+    assert.equal(safeTokenEqual('secret-token-123', 'secret-token-123'), true);
+    assert.equal(safeTokenEqual('secret-token-123', 'short'), false);
+    assert.equal(safeTokenEqual('', 'secret'), false);
+
+    // Never loaded keysFile -> 503 fail-closed (never degrades to open)
+    const neverLoaded = new PatchKeyStore({ keysFile: missingFile });
+    const res503 = neverLoaded.authenticate({ headers: {} }, 'org', 'repo');
+    assert.equal(res503.ok, false);
+    assert.equal(res503.status, 503);
+
+    // Valid load followed by corrupt hot-reload -> retains last good _fileEntries, never degrades to open
+    fs.writeFileSync(keysFile, JSON.stringify({ alice: 'sk_alice_good' }));
+    const store = new PatchKeyStore({ keysFile });
+    assert.equal(store.authenticate({ headers: { authorization: 'Bearer sk_alice_good' } }, 'org', 'repo').ok, true);
+
+    await new Promise((r) => setTimeout(r, 20));
+    fs.writeFileSync(keysFile, '{broken json!!!');
+    // Unauthenticated request MUST NOT be open (must be 401)
+    const afterCorruptNoAuth = store.authenticate({ headers: {} }, 'org', 'repo');
+    assert.equal(afterCorruptNoAuth.ok, false);
+    assert.equal(afterCorruptNoAuth.status, 401);
+    // Previously valid key still works via retained _fileEntries
+    const afterCorruptValid = store.authenticate({ headers: { authorization: 'Bearer sk_alice_good' } }, 'org', 'repo');
+    assert.equal(afterCorruptValid.ok, true);
+    assert.equal(afterCorruptValid.nickname, 'alice');
+  } finally {
+    await fsp.rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test('P1-1: TRUST_PROXY_HEADERS default false, inferBaseUrl validation, and single-pass applyTemplate', () => {
+  const { inferBaseUrl } = require('../src/app');
+  const { applyTemplate } = require('../src/promptRenderer');
+
+  const prev = process.env.TRUST_PROXY_HEADERS;
+  delete process.env.TRUST_PROXY_HEADERS;
+  try {
+    const s = new Settings({ useGhCli: false });
+    assert.equal(s.trustProxyHeaders, false);
+
+    // Ignores X-Forwarded-* when trustProxyHeaders is false
+    const u1 = inferBaseUrl(
+      { headers: { host: '127.0.0.1:8000', 'x-forwarded-proto': 'https', 'x-forwarded-host': 'evil.com' } },
+      s
+    );
+    assert.equal(u1, 'http://127.0.0.1:8000');
+
+    // When trustProxyHeaders is true, strictly validates proto & host
+    const sTrust = new Settings({ trustProxyHeaders: true, useGhCli: false });
+    assert.equal(
+      inferBaseUrl(
+        { headers: { host: '127.0.0.1:8000', 'x-forwarded-proto': 'https', 'x-forwarded-host': 'gw.example.com:8443' } },
+        sTrust
+      ),
+      'https://gw.example.com:8443'
+    );
+    assert.equal(
+      inferBaseUrl(
+        { headers: { host: '127.0.0.1:8000', 'x-forwarded-proto': 'javascript', 'x-forwarded-host': 'evil.com/inject' } },
+        sTrust
+      ),
+      'http://127.0.0.1:8000'
+    );
+  } finally {
+    if (prev !== undefined) process.env.TRUST_PROXY_HEADERS = prev;
+  }
+
+  // Single-pass applyTemplate prevents double-expansion
+  const rendered = applyTemplate('A={{OWNER}} B={{REPO}}', {
+    OWNER: '{{REPO}}',
+    REPO: 'SECRET_EXPANDED',
+  });
+  assert.equal(rendered, 'A={{REPO}} B=SECRET_EXPANDED');
+});
+
+test('P1-2 & P1-7: log redirect SSRF validation, GitHubClient 3xx error, and gitProxy manual redirect whitelist', async () => {
+  const { GitHubClient, GitHubAPIError, isAllowedLogRedirectUrl } = require('../src/githubClient');
+
+  // Log redirect URL checks
+  assert.equal(isAllowedLogRedirectUrl('https://pipelines.actions.githubusercontent.com/log?sig=1', 'https://api.github.com'), true);
+  assert.equal(isAllowedLogRedirectUrl('https://productionresultssa0.blob.core.windows.net/logs/1', 'https://api.github.com'), true);
+  assert.equal(isAllowedLogRedirectUrl('http://127.0.0.1:9999/blob/1', 'http://127.0.0.1:9999'), true);
+  assert.equal(isAllowedLogRedirectUrl('http://169.254.169.254/latest/meta-data/', 'https://api.github.com'), false);
+  assert.equal(isAllowedLogRedirectUrl('https://169.254.169.254/latest/meta-data/', 'https://api.github.com'), false);
+  assert.equal(isAllowedLogRedirectUrl('http://10.0.0.1/internal', 'https://api.github.com'), false);
+  assert.equal(isAllowedLogRedirectUrl('https://evil.example.com/steal', 'https://api.github.com'), false);
+  assert.equal(isAllowedLogRedirectUrl('http://pipelines.actions.githubusercontent.com/log', 'https://api.github.com'), false);
+
+  // Mock upstream server for GitHubClient 3xx and gitProxy redirect whitelist
+  const mockUpstream = http.createServer((req, res) => {
+    const u = new URL(req.url, 'http://127.0.0.1');
+    if (u.pathname === '/repos/alice/demo/pulls') {
+      res.writeHead(302, { Location: 'https://evil.example.com/pulls' });
+      res.end();
+      return;
+    }
+    if (u.pathname === '/alice/demo.git/info/refs') {
+      res.writeHead(302, { Location: `${upstreamUrl}/alice/secret.git/info/refs?service=git-upload-pack` });
+      res.end();
+      return;
+    }
+    if (u.pathname === '/alice/ext.git/info/refs') {
+      res.writeHead(302, { Location: 'https://evil.example.com/alice/demo.git/info/refs?service=git-upload-pack' });
+      res.end();
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  const upstreamUrl = await listenServer(mockUpstream);
+
+  const settings = new Settings({
+    githubApiBase: upstreamUrl,
+    githubWebBase: upstreamUrl,
+    inlineRules: ['alice/demo', 'alice/ext'],
+    useGhCli: false,
+  });
+  const gh = new GitHubClient(settings);
+  const gwServer = createGatewayServer(settings);
+  const gwUrl = await listenServer(gwServer);
+
+  try {
+    // P1-7: _request throws GitHubAPIError on 3xx
+    await assert.rejects(
+      () => gh.listPrs('alice', 'demo'),
+      (err) => err instanceof GitHubAPIError && err.statusCode === 502 && /redirect/i.test(err.message)
+    );
+
+    // P1-2: gitProxy rejects 3xx redirect to non-whitelisted repo with 403
+    const r403 = await fetch(`${gwUrl}/alice/demo.git/info/refs?service=git-upload-pack`);
+    assert.equal(r403.status, 403);
+
+    // P1-2: gitProxy rejects 3xx redirect to untrusted origin with 502
+    const r502 = await fetch(`${gwUrl}/alice/ext.git/info/refs?service=git-upload-pack`);
+    assert.equal(r502.status, 502);
+  } finally {
+    await closeServer(gwServer);
+    await closeServer(mockUpstream);
+  }
+});
+
+test('P1-3, P1-4, P1-5, P1-8 & P2: git hardening, admin headers, store recovery, health redaction, CLI & models', async () => {
+  const { GitPatchEngine, sanitizeGitError } = require('../src/gitOps');
+  const { validateBranchName, validatePatchSubmission } = require('../src/models');
+  const { ContentStore } = require('../src/store');
+  const { parseCliArgs } = require('../index');
+
+  const tmp = await fsp.mkdtemp(path.join(os.tmpdir(), 'ggw-misc-test-'));
+
+  try {
+    // P1-3: validateBranchName rejects leading dash
+    assert.throws(() => validateBranchName('-flag'), /invalid git branch name/);
+    assert.throws(() => validateBranchName('--upload-pack=evil'), /invalid git branch name/);
+    assert.equal(validateBranchName('feat/ok-1'), 'feat/ok-1');
+
+    // P2: validatePatchSubmission rejects JSON arrays
+    assert.throws(() => validatePatchSubmission([]), /must be an object/);
+
+    // P2: parseCliArgs validates --port
+    assert.throws(() => parseCliArgs(['node', 'index.js', '--port', 'abc']), /Invalid --port/);
+    assert.throws(() => parseCliArgs(['node', 'index.js', '--port', '0']), /Invalid --port/);
+    assert.throws(() => parseCliArgs(['node', 'index.js', '--port', '70000']), /Invalid --port/);
+    assert.deepEqual(parseCliArgs(['node', 'index.js', '--port', '8080']), { port: 8080 });
+
+    // P1-3 & P2: GitPatchEngine _gitEnv hardening, stale ggw-req-* cleanup, and token sanitization
+    const workDir = path.join(tmp, 'temp', 'work');
+    const staleDir = path.join(workDir, 'ggw-req-stale-123');
+    fs.mkdirSync(staleDir, { recursive: true });
+    fs.writeFileSync(path.join(staleDir, 'dummy'), 'x');
+
+    const s = new Settings({
+      tempDir: path.join(tmp, 'temp'),
+      githubToken: 'custom_secret_tok_999',
+      adminToken: 'adm',
+      contentDir: path.join(tmp, 'content'),
+      inlineRules: ['alice/demo'],
+      useGhCli: false,
+    });
+    const engine = new GitPatchEngine(s);
+    assert.equal(fs.existsSync(staleDir), false, 'stale ggw-req-* dir must be cleaned up on startup');
+
+    const env = engine._gitEnv({ withAuth: true });
+    const kv = {};
+    const cnt = Number(env.GIT_CONFIG_COUNT);
+    for (let i = 0; i < cnt; i++) kv[env[`GIT_CONFIG_KEY_${i}`]] = env[`GIT_CONFIG_VALUE_${i}`];
+    assert.equal(kv['core.hooksPath'], '/dev/null');
+    assert.equal(kv['core.fsmonitor'], 'false');
+    assert.equal(kv['protocol.ext.allow'], 'never');
+    assert.equal(kv['core.symlinks'], 'false');
+
+    const sanitized = sanitizeGitError(
+      'fatal: failed ghp_AbCdEf123456 and github_pat_XYZ_987 and custom_secret_tok_999',
+      'custom_secret_tok_999'
+    );
+    assert.equal(sanitized.includes('ghp_AbCdEf123456'), false);
+    assert.equal(sanitized.includes('github_pat_XYZ_987'), false);
+    assert.equal(sanitized.includes('custom_secret_tok_999'), false);
+
+    // P1-8: ContentStore deep-clone rollback on write failure + runtime corruption quarantine
+    const storeDir = path.join(tmp, 'store');
+    const store = new ContentStore(storeDir);
+    store.setGlobalPrompt('v1 prompt');
+    const origWrite = store._writeAtomic.bind(store);
+    store._writeAtomic = () => { throw new Error('disk full'); };
+    assert.throws(() => store.setGlobalPrompt('v2 broken'), /disk full/);
+    assert.equal(store.getGlobalPrompt().content, 'v1 prompt', 'memory state must not mutate on failed write');
+    store._writeAtomic = origWrite;
+
+    // Runtime corruption recovery with random suffix quarantine
+    await new Promise((r) => setTimeout(r, 20));
+    fs.writeFileSync(path.join(storeDir, 'content.json'), '{corrupted!!!');
+    const recovered = store.getGlobalPrompt();
+    assert.equal(recovered.is_default, true);
+    const quarantined = fs.readdirSync(storeDir).filter((f) => /^content\.corrupt-\d{8}T\d{6}Z-[0-9a-f]{8}\.json$/.test(f));
+    assert.equal(quarantined.length, 1);
+
+    // P1-4 & P2: Admin security headers, URIError -> 400, /health hides host absolute paths
+    const gwServer = createGatewayServer(s);
+    const gwUrl = await listenServer(gwServer);
+    try {
+      const adminRes = await fetch(`${gwUrl}/admin/`, { headers: { Accept: 'text/html' } });
+      assert.equal(adminRes.status, 200);
+      assert.equal(adminRes.headers.get('x-frame-options'), 'DENY');
+      assert.equal(adminRes.headers.get('x-content-type-options'), 'nosniff');
+      assert.equal(adminRes.headers.get('cache-control'), 'no-store');
+      assert.match(adminRes.headers.get('content-security-policy') || '', /frame-ancestors 'none'/);
+      const adminHtml = await adminRes.text();
+      assert.match(adminHtml, /encodeURIComponent/);
+
+      // Malformed percent-encoding -> 400
+      const badUri = await fetch(`${gwUrl}/%E0%A4%A`);
+      assert.equal(badUri.status, 400);
+
+      // /health must not leak host absolute paths
+      const healthText = await (await fetch(`${gwUrl}/health`)).text();
+      const health = JSON.parse(healthText);
+      assert.equal(health.gh_config_dir, undefined);
+      assert.equal(health.temp_dir, undefined);
+      assert.equal(health.repo_rules_file, undefined);
+      assert.equal(health.content_store.path, undefined);
+      assert.equal(health.patch_auth.keys_file, undefined);
+      assert.equal(healthText.includes(tmp), false, '/health must not leak host absolute paths');
+    } finally {
+      await closeServer(gwServer);
+    }
+
+    // P1-5: docker-compose.yml uses /home/node/.config/gh and 127.0.0.1 default bind
+    const compose = fs.readFileSync(path.join(__dirname, '..', 'docker-compose.yml'), 'utf-8');
+    assert.match(compose, /GH_CONFIG_DIR:\s*"\/home\/node\/\.config\/gh"/);
+    assert.match(compose, /:\/home\/node\/\.config\/gh:ro/);
+    assert.match(compose, /\$\{BIND_HOST:-127\.0\.0\.1\}:8000:8000/);
+  } finally {
+    await fsp.rm(tmp, { recursive: true, force: true });
+  }
+});

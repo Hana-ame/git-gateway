@@ -2,11 +2,16 @@
 'use strict';
 
 const { Readable } = require('stream');
+const { pipeline } = require('stream/promises');
+const { isValidRepoSegment } = require('./config');
 
 const HOP_BY_HOP = new Set([
   'connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization',
   'te', 'trailers', 'transfer-encoding', 'upgrade', 'host', 'content-length', 'authorization',
 ]);
+
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+const MAX_REDIRECTS = 3;
 
 function upstreamAuthHeader(settings) {
   const tok = settings.resolveGithubToken();
@@ -14,27 +19,113 @@ function upstreamAuthHeader(settings) {
   return 'Basic ' + Buffer.from(`x-access-token:${tok}`, 'utf-8').toString('base64');
 }
 
-async function readBoundedBody(req, maxBytes) {
-  const cl = Number(req.headers['content-length'] || 0);
-  if (Number.isFinite(cl) && cl > maxBytes) return null;
-  const chunks = [];
-  let total = 0;
-  for await (const chunk of req) {
-    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-    total += buf.length;
-    if (total > maxBytes) return null;
-    chunks.push(buf);
-  }
-  return Buffer.concat(chunks);
+function readBoundedBody(req, maxBytes) {
+  return new Promise((resolve, reject) => {
+    const cl = Number(req.headers['content-length'] || 0);
+    if (Number.isFinite(cl) && cl > maxBytes) {
+      req.pause();
+      req.resume();
+      return resolve(null);
+    }
+
+    const chunks = [];
+    let total = 0;
+    let settled = false;
+
+    const cleanup = () => {
+      req.off('data', onData);
+      req.off('end', onEnd);
+      req.off('error', onError);
+    };
+
+    const onData = (chunk) => {
+      if (settled) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      total += buf.length;
+      if (total > maxBytes) {
+        settled = true;
+        cleanup();
+        req.pause();
+        req.resume();
+        resolve(null);
+        return;
+      }
+      chunks.push(buf);
+    };
+
+    const onEnd = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(Buffer.concat(chunks));
+    };
+
+    const onError = (err) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    };
+
+    req.on('data', onData);
+    req.on('end', onEnd);
+    req.on('error', onError);
+  });
 }
 
-function sendJson(res, status, data) {
+function sendJson(res, status, data, extraHeaders = {}) {
   const payload = JSON.stringify(data);
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
     'Content-Length': Buffer.byteLength(payload),
+    ...extraHeaders,
   });
   res.end(payload);
+}
+
+function validateGitRedirectTarget(location, currentUrl, settings) {
+  let target;
+  let webBase;
+  try {
+    target = new URL(location, currentUrl);
+    webBase = new URL(settings.githubWebBase);
+  } catch {
+    return { ok: false, status: 502, error: 'invalid upstream redirect URL' };
+  }
+
+  if (target.origin !== webBase.origin) {
+    return { ok: false, status: 502, error: 'upstream redirect to untrusted origin blocked' };
+  }
+
+  const basePath = webBase.pathname.replace(/\/+$/, '');
+  let relPath = target.pathname;
+  if (basePath && relPath.startsWith(basePath + '/')) {
+    relPath = relPath.slice(basePath.length);
+  }
+  const parts = relPath.replace(/^\/+/, '').split('/');
+  if (parts.length < 2) {
+    return { ok: false, status: 502, error: 'upstream redirect path missing owner/repo' };
+  }
+
+  let newOwner;
+  let newRepo;
+  try {
+    newOwner = decodeURIComponent(parts[0]);
+    newRepo = decodeURIComponent(parts[1]);
+  } catch {
+    return { ok: false, status: 502, error: 'invalid encoding in upstream redirect path' };
+  }
+  if (newRepo.endsWith('.git')) newRepo = newRepo.slice(0, -4);
+
+  if (!isValidRepoSegment(newOwner) || !isValidRepoSegment(newRepo)) {
+    return { ok: false, status: 502, error: 'invalid owner/repo in upstream redirect' };
+  }
+
+  if (!settings.isRepoAllowed(newOwner, newRepo)) {
+    return { ok: false, status: 403, error: `redirect target repo not allowed: ${newOwner}/${newRepo}` };
+  }
+
+  return { ok: true, url: target.toString() };
 }
 
 async function handleGitSmartHttp(req, res, urlObj, settings, owner, repo, repoPath, servicePath) {
@@ -46,6 +137,9 @@ async function handleGitSmartHttp(req, res, urlObj, settings, owner, repo, repoP
       hint: `Submit your changes as a patch via POST /${repoPath}/patches?nickname=<your_nick>&base_branch=<branch>`,
     });
   }
+
+  const encOwner = encodeURIComponent(owner);
+  const encRepo = encodeURIComponent(repo);
 
   let upstreamUrl;
   if (servicePath === 'info/refs') {
@@ -59,12 +153,12 @@ async function handleGitSmartHttp(req, res, urlObj, settings, owner, repo, repoP
         error: 'only service=git-upload-pack is allowed on this read-only clone proxy',
       });
     }
-    upstreamUrl = `${settings.githubWebBase}/${owner}/${repo}.git/info/refs?service=git-upload-pack`;
+    upstreamUrl = `${settings.githubWebBase}/${encOwner}/${encRepo}.git/info/refs?service=git-upload-pack`;
   } else if (servicePath === 'git-upload-pack') {
     if (req.method !== 'POST') {
       return sendJson(res, 405, { ok: false, error: 'git-upload-pack only allows POST' });
     }
-    upstreamUrl = `${settings.githubWebBase}/${owner}/${repo}.git/git-upload-pack`;
+    upstreamUrl = `${settings.githubWebBase}/${encOwner}/${encRepo}.git/git-upload-pack`;
   } else {
     return sendJson(res, 404, { ok: false, error: 'unsupported git endpoint' });
   }
@@ -85,42 +179,88 @@ async function handleGitSmartHttp(req, res, urlObj, settings, owner, repo, repoP
   if (req.method === 'POST') {
     const buf = await readBoundedBody(req, settings.maxGitProxyBodyBytes);
     if (buf === null) {
-      return sendJson(res, 413, {
-        ok: false,
-        error: `git-upload-pack request body exceeds limit (${settings.maxGitProxyBodyBytes} bytes)`,
-      });
+      return sendJson(
+        res,
+        413,
+        {
+          ok: false,
+          error: `git-upload-pack request body exceeds limit (${settings.maxGitProxyBodyBytes} bytes)`,
+        },
+        { Connection: 'close' }
+      );
     }
     body = buf;
   }
 
-  let upstreamResp;
-  try {
-    upstreamResp = await fetch(upstreamUrl, {
-      method: req.method,
-      headers: fwdHeaders,
-      body,
-      redirect: 'follow',
-    });
-  } catch (err) {
-    return sendJson(res, 502, { ok: false, error: `upstream git clone proxy error: ${err.message}` });
-  }
+  const timeoutMs = Math.max(5000, (settings.gitTimeoutSeconds || 120) * 1000);
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  const onClientClose = () => {
+    if (!res.writableEnded) ctrl.abort();
+  };
+  res.on('close', onClientClose);
 
-  const respHeaders = {};
-  for (const [k, v] of upstreamResp.headers.entries()) {
-    const lower = k.toLowerCase();
-    // Node fetch auto-decompresses gzip responses, so skip content-encoding to avoid double decode
-    if (!HOP_BY_HOP.has(lower) && lower !== 'content-encoding') {
-      respHeaders[k] = v;
+  try {
+    let currentUrl = upstreamUrl;
+    let upstreamResp;
+
+    for (let hops = 0; hops <= MAX_REDIRECTS; hops++) {
+      try {
+        upstreamResp = await fetch(currentUrl, {
+          method: req.method,
+          headers: fwdHeaders,
+          body,
+          redirect: 'manual',
+          signal: ctrl.signal,
+        });
+      } catch (err) {
+        if (!res.headersSent) {
+          return sendJson(res, 502, { ok: false, error: `upstream git clone proxy error: ${err.message}` });
+        }
+        return;
+      }
+
+      if (!REDIRECT_STATUSES.has(upstreamResp.status)) {
+        break;
+      }
+
+      const location = upstreamResp.headers.get('location');
+      try { await upstreamResp.body?.cancel(); } catch { /* ignore */ }
+
+      if (!location || hops === MAX_REDIRECTS) {
+        return sendJson(res, 502, { ok: false, error: 'upstream git redirect limit exceeded or missing location' });
+      }
+
+      const checked = validateGitRedirectTarget(location, currentUrl, settings);
+      if (!checked.ok) {
+        return sendJson(res, checked.status, { ok: false, error: checked.error });
+      }
+      currentUrl = checked.url;
     }
-  }
-  res.writeHead(upstreamResp.status, respHeaders);
-  if (upstreamResp.body) {
-    const nodeStream = Readable.fromWeb(upstreamResp.body);
-    nodeStream.on('error', () => res.end());
-    nodeStream.pipe(res);
-  } else {
-    res.end();
+
+    const respHeaders = {};
+    for (const [k, v] of upstreamResp.headers.entries()) {
+      const lower = k.toLowerCase();
+      // Node fetch auto-decompresses gzip responses, so skip content-encoding to avoid double decode
+      if (!HOP_BY_HOP.has(lower) && lower !== 'content-encoding') {
+        respHeaders[k] = v;
+      }
+    }
+    res.writeHead(upstreamResp.status, respHeaders);
+    if (upstreamResp.body) {
+      const nodeStream = Readable.fromWeb(upstreamResp.body);
+      try {
+        await pipeline(nodeStream, res);
+      } catch (err) {
+        if (!res.destroyed) res.destroy(err);
+      }
+    } else {
+      res.end();
+    }
+  } finally {
+    clearTimeout(timer);
+    res.off('close', onClientClose);
   }
 }
 
-module.exports = { handleGitSmartHttp, readBoundedBody };
+module.exports = { handleGitSmartHttp, readBoundedBody, validateGitRedirectTarget };

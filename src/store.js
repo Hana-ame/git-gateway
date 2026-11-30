@@ -63,6 +63,10 @@ function emptyState() {
   };
 }
 
+function cloneState(state) {
+  return JSON.parse(JSON.stringify(state));
+}
+
 class ContentStore {
   constructor(contentDir = null) {
     this._dir = contentDir ? path.resolve(contentDir) : null;
@@ -104,9 +108,14 @@ class ContentStore {
   }
 
   _quarantine() {
-    if (!this._statePath || !fs.existsSync(this._statePath)) return;
+    if (!this._statePath || !fs.existsSync(this._statePath)) {
+      this._state = emptyState();
+      this._sig = null;
+      return;
+    }
     const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z');
-    const target = path.join(this._dir, `content.corrupt-${stamp}.json`);
+    const rand = crypto.randomBytes(4).toString('hex');
+    const target = path.join(this._dir, `content.corrupt-${stamp}-${rand}.json`);
     try {
       fs.renameSync(this._statePath, target);
       console.error(`[git-gateway] corrupt content.json quarantined to ${target}`);
@@ -131,8 +140,8 @@ class ContentStore {
     if (!this._persistent) return;
     const sig = this._signature();
     if (!force && sig === this._sig) return;
-    this._sig = sig;
     if (!sig) {
+      this._sig = null;
       this._state = emptyState();
       return;
     }
@@ -154,16 +163,26 @@ class ContentStore {
       }
     }
     this._state = state;
+    this._sig = sig;
   }
 
-  _writeAtomic() {
+  _writeAtomic(stateToWrite) {
     if (!this._persistent || !this._statePath) return;
     const tmp = path.join(this._dir, `.content-${crypto.randomBytes(6).toString('hex')}.json`);
+    let fd = null;
     try {
-      fs.writeFileSync(tmp, JSON.stringify(this._state, null, 2), 'utf-8');
+      const payload = JSON.stringify(stateToWrite, null, 2);
+      fd = fs.openSync(tmp, 'w');
+      fs.writeFileSync(fd, payload, 'utf-8');
+      fs.fsyncSync(fd);
+      fs.closeSync(fd);
+      fd = null;
       fs.renameSync(tmp, this._statePath);
       this._sig = this._signature();
     } catch (err) {
+      if (fd !== null) {
+        try { fs.closeSync(fd); } catch { /* ignore */ }
+      }
       try { fs.unlinkSync(tmp); } catch { /* ignore */ }
       this._lastError = `${err.code || err.name}: ${err.message}`;
       throw err;
@@ -171,14 +190,28 @@ class ContentStore {
   }
 
   _mutate(fn) {
-    if (this._persistent) this._reload(true);
-    fn(this._state);
-    this._writeAtomic();
+    if (this._persistent) {
+      try {
+        this._reload(true);
+      } catch (err) {
+        this._lastError = `runtime reload failed, quarantining corrupt store: ${err.message}`;
+        this._quarantine();
+      }
+    }
+    const nextState = cloneState(this._state);
+    fn(nextState);
+    this._writeAtomic(nextState);
+    this._state = nextState;
   }
 
   _snapshot() {
     if (this._persistent) {
-      try { this._reload(false); } catch { /* ignore */ }
+      try {
+        this._reload(false);
+      } catch (err) {
+        this._lastError = `runtime reload failed, quarantining corrupt store: ${err.message}`;
+        this._quarantine();
+      }
     }
     return this._state;
   }
@@ -187,7 +220,7 @@ class ContentStore {
     const st = this._snapshot();
     return {
       mode: this._persistent ? 'file' : 'memory',
-      path: this._persistent ? this._statePath : null,
+      configured: Boolean(this._dir),
       degraded_reason: this._degradedReason,
       last_error: this._lastError,
       global_prompt_customized: Boolean(st.global_prompt),

@@ -33,6 +33,7 @@ function validateBranchName(value) {
     branch = branch.slice('refs/heads/'.length);
   }
   if (
+    branch.startsWith('-') ||
     BRANCH_BAD_RE.test(branch) ||
     branch.endsWith('.lock') ||
     branch.endsWith('.') ||
@@ -58,7 +59,7 @@ function buildAgentBranch(nickname, originalBranch) {
 }
 
 function validatePatchSubmission(input) {
-  if (!input || typeof input !== 'object') {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
     throw new Error('submission payload must be an object');
   }
   const nickname = validateNickname(input.nickname);

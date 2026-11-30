@@ -14,15 +14,15 @@ services:
       REPO_RULES_FILE: "/app/repos.txt"
       # Admin 下发的 prompt/TODO 落盘目录（必须指向下面的命名卷，否则重启即丢）
       CONTENT_DIR: "/var/lib/git-gateway/content"
-      GH_CONFIG_DIR: "/home/gateway/.config/gh"
+      GH_CONFIG_DIR: "/home/node/.config/gh"
     ports:
-      - "${GATEWAY_BIND_ADDR:-${GATEWAY_ADDR:-${BIND_HOST:-0.0.0.0}:${GATEWAY_PORT:-8000}}}:8000"
+      - "${BIND_HOST:-127.0.0.1}:8000:8000"
     volumes:
       # 1. 只读挂载 gitignore 风格白名单/黑名单规则文件（支持热重载）
       - ./repos.txt:/app/repos.txt:ro
       # 2. 默认使用宿主机已登录的 gh CLI 凭据（先在宿主机执行 `gh auth login`）
       #    如改为在 .env 中传 GITHUB_TOKEN，可注释掉下面这行
-      - ${GH_HOST_CONFIG_DIR:-~/.config/gh}:/home/gateway/.config/gh:ro
+      - ${GH_HOST_CONFIG_DIR:-~/.config/gh}:/home/node/.config/gh:ro
       # 3. Admin prompt/TODO 的持久化卷：容器重建/升级后内容仍在
       #    注意：read_only 根文件系统下，这是唯一可写的数据目录
       - git-gateway-data:/var/lib/git-gateway

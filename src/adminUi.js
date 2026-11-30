@@ -102,6 +102,7 @@ function renderAdminHtml() {
     const $ = (id) => document.getElementById(id);
     const getToken = () => sessionStorage.getItem(KEY_STORE) || '';
     const authHeaders = () => ({ Authorization: 'Bearer ' + getToken() });
+    const encodeRepoPath = (repoPath) => String(repoPath || '').split('/').map((seg) => encodeURIComponent(seg)).join('/');
 
     async function api(path, opts = {}) {
       const res = await fetch(path, { ...opts, headers: { ...authHeaders(), ...(opts.headers || {}) } });
@@ -137,9 +138,10 @@ function renderAdminHtml() {
       if (!repo || !getToken()) return;
       $('repoStatus').textContent = '加载仓库配置中…';
       try {
+        const encoded = encodeRepoPath(repo);
         const [p, t] = await Promise.all([
-          api('/admin/' + repo + '/prompt'),
-          api('/admin/' + repo + '/todo'),
+          api('/admin/' + encoded + '/prompt'),
+          api('/admin/' + encoded + '/todo'),
         ]);
         $('repoPrompt').value = p.content || '';
         $('repoPromptScope').textContent = '当前作用域: ' + (p.scope || '-');
@@ -183,7 +185,7 @@ function renderAdminHtml() {
     $('saveRepoPromptBtn').onclick = async () => {
       const repo = $('repoSelect').value; if (!repo) return;
       try {
-        await api('/admin/' + repo + '/prompt', { method: 'PUT', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: $('repoPrompt').value });
+        await api('/admin/' + encodeRepoPath(repo) + '/prompt', { method: 'PUT', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: $('repoPrompt').value });
         $('repoStatus').textContent = '已保存分仓 Prompt';
         loadRepoData();
       } catch (e) { $('repoStatus').textContent = '失败：' + e.message; }
@@ -191,7 +193,7 @@ function renderAdminHtml() {
     $('delRepoPromptBtn').onclick = async () => {
       const repo = $('repoSelect').value; if (!repo) return;
       try {
-        await api('/admin/' + repo + '/prompt', { method: 'DELETE' });
+        await api('/admin/' + encodeRepoPath(repo) + '/prompt', { method: 'DELETE' });
         $('repoStatus').textContent = '已删除分仓 Prompt 覆盖，回退全局';
         loadRepoData();
       } catch (e) { $('repoStatus').textContent = '失败：' + e.message; }
@@ -199,7 +201,7 @@ function renderAdminHtml() {
     $('saveRepoTodoBtn').onclick = async () => {
       const repo = $('repoSelect').value; if (!repo) return;
       try {
-        await api('/admin/' + repo + '/todo', { method: 'PUT', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: $('repoTodo').value });
+        await api('/admin/' + encodeRepoPath(repo) + '/todo', { method: 'PUT', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: $('repoTodo').value });
         $('repoStatus').textContent = '已保存 TODO';
       } catch (e) { $('repoStatus').textContent = '失败：' + e.message; }
     };

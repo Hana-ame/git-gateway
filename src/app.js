@@ -1,13 +1,13 @@
 // src/app.js — Zero-dependency Node.js HTTP server & route dispatcher for git-gateway
 'use strict';
 
-const crypto = require('crypto');
 const http = require('http');
 const { ContentStore } = require('./store');
 const { GitHubClient, GitHubAPIError } = require('./githubClient');
 const { GitPatchEngine, PatchValidationError } = require('./gitOps');
 const { handleGitSmartHttp, readBoundedBody } = require('./gitProxy');
 const { validatePatchSubmission } = require('./models');
+const { safeTokenEqual } = require('./patchAuth');
 const { renderAgentLanding, renderTodoPage } = require('./promptRenderer');
 const { renderAdminHtml } = require('./adminUi');
 
@@ -16,30 +16,45 @@ const PR_CI_RE = /^prs\/(\d+)\/ci$/;
 const PR_LOGS_RE = /^prs\/(\d+)\/logs$/;
 const JOB_LOGS_RE = /^actions\/jobs\/(\d+)\/logs$/;
 
-function sendJson(res, status, data) {
+const VALID_HOST_RE = /^(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*|\[[0-9A-Fa-f:]+\])(?::(\d{1,5}))?$/;
+
+const ADMIN_SECURITY_HEADERS = {
+  'X-Frame-Options': 'DENY',
+  'X-Content-Type-Options': 'nosniff',
+  'Cache-Control': 'no-store',
+  'Content-Security-Policy': "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; frame-ancestors 'none'",
+};
+
+function sendJson(res, status, data, extraHeaders = {}) {
   const body = JSON.stringify(data);
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
     'Content-Length': Buffer.byteLength(body),
+    ...extraHeaders,
   });
   res.end(body);
 }
 
-function sendText(res, status, text, contentType = 'text/plain; charset=utf-8') {
+function sendText(res, status, text, contentType = 'text/plain; charset=utf-8', extraHeaders = {}) {
   const body = String(text ?? '');
   res.writeHead(status, {
     'Content-Type': contentType,
     'Content-Length': Buffer.byteLength(body),
+    ...extraHeaders,
   });
   res.end(body);
 }
 
-function safeTokenEqual(provided, expected) {
-  if (!provided || !expected) return false;
-  const a = Buffer.from(String(provided), 'utf-8');
-  const b = Buffer.from(String(expected), 'utf-8');
-  if (a.length !== b.length) return false;
-  return crypto.timingSafeEqual(a, b);
+function isValidHostHeader(value) {
+  const s = String(value || '').trim();
+  if (!s || s.length > 255) return false;
+  const m = VALID_HOST_RE.exec(s);
+  if (!m) return false;
+  if (m[1] !== undefined) {
+    const port = Number.parseInt(m[1], 10);
+    if (!Number.isFinite(port) || port < 1 || port > 65535) return false;
+  }
+  return true;
 }
 
 function wantsJson(req, urlObj) {
@@ -53,13 +68,20 @@ function wantsJson(req, urlObj) {
 function inferBaseUrl(req, settings) {
   if (settings.publicBaseUrl) return settings.publicBaseUrl;
   let proto = 'http';
-  let host = req.headers.host || `${settings.host}:${settings.port}`;
+  const fallbackHost = `${settings.host}:${settings.port}`;
+  let host = isValidHostHeader(req.headers.host) ? String(req.headers.host).trim() : fallbackHost;
   if (settings.trustProxyHeaders) {
     if (req.headers['x-forwarded-proto']) {
-      proto = String(req.headers['x-forwarded-proto']).split(',')[0].trim() || proto;
+      const candidateProto = String(req.headers['x-forwarded-proto']).split(',')[0].trim().toLowerCase();
+      if (candidateProto === 'http' || candidateProto === 'https') {
+        proto = candidateProto;
+      }
     }
     if (req.headers['x-forwarded-host']) {
-      host = String(req.headers['x-forwarded-host']).split(',')[0].trim() || host;
+      const candidateHost = String(req.headers['x-forwarded-host']).split(',')[0].trim();
+      if (isValidHostHeader(candidateHost)) {
+        host = candidateHost;
+      }
     }
   }
   return `${proto}://${host}`.replace(/\/+$/, '');
@@ -151,7 +173,12 @@ function createGatewayHandler(settings) {
 
     const rawBody = await readBoundedBody(req, settings.maxPatchBytes);
     if (rawBody === null) {
-      return sendJson(res, 413, { ok: false, error: `patch exceeds limit (${settings.maxPatchBytes} bytes)` });
+      return sendJson(
+        res,
+        413,
+        { ok: false, error: `patch exceeds limit (${settings.maxPatchBytes} bytes)` },
+        { Connection: 'close' }
+      );
     }
 
     const ctype = String(req.headers['content-type'] || '').toLowerCase();
@@ -178,7 +205,7 @@ function createGatewayHandler(settings) {
       return sendJson(res, 400, { ok: false, status: 'failed', error: 'invalid submission', detail: err.message });
     }
 
-    if (patchAuth.mode === 'key' && rawInput && typeof rawInput === 'object') {
+    if (patchAuth.mode === 'key' && rawInput && typeof rawInput === 'object' && !Array.isArray(rawInput)) {
       const providedNick = String(rawInput.nickname || '').trim();
       if (providedNick && providedNick.toLowerCase() !== patchAuth.nickname.toLowerCase()) {
         return sendJson(res, 403, {
@@ -272,8 +299,16 @@ function createGatewayHandler(settings) {
 
   return async (req, res) => {
     try {
-      const urlObj = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
-      const pathname = decodeURIComponent(urlObj.pathname);
+      const urlObj = new URL(req.url || '/', `http://${isValidHostHeader(req.headers.host) ? req.headers.host : 'localhost'}`);
+      let pathname;
+      try {
+        pathname = decodeURIComponent(urlObj.pathname);
+      } catch (err) {
+        if (err instanceof URIError) {
+          return sendJson(res, 400, { ok: false, error: 'invalid URL encoding in path' });
+        }
+        throw err;
+      }
       const method = (req.method || 'GET').toUpperCase();
       const base = inferBaseUrl(req, settings);
 
@@ -283,7 +318,7 @@ function createGatewayHandler(settings) {
           service: 'git-gateway',
           version: VERSION,
           runtime: 'node',
-          repo_rules_file: settings.repoRulesFile,
+          repo_rules_configured: Boolean(settings.repoRulesFile),
           repo_rules_count: settings.activeRules().length,
           repo_aliases: settings.repoAliases,
           usage: {
@@ -312,12 +347,10 @@ function createGatewayHandler(settings) {
           github_token_configured: Boolean(settings.resolveGithubToken()),
           github_token_source: settings.tokenSource(),
           github_token_hint: settings.tokenHint(),
-          gh_config_dir: settings.ghConfigDir,
           admin_token_configured: Boolean(settings.adminToken),
-          repo_rules_file: settings.repoRulesFile,
+          repo_rules_configured: Boolean(settings.repoRulesFile),
           repo_rules_count: settings.activeRules().length,
           repo_aliases: settings.repoAliases,
-          temp_dir: settings.tempDir,
           local_storage: 'git worktrees in OS temp dir (deleted per request)',
           patch_auth: settings.patchAuthInfo(),
           content_store: store.info(),
@@ -382,7 +415,7 @@ function createGatewayHandler(settings) {
         !wantsJson(req, urlObj) &&
         String(req.headers.accept || '').toLowerCase().includes('text/html')
       ) {
-        return sendText(res, 200, renderAdminHtml(), 'text/html; charset=utf-8');
+        return sendText(res, 200, renderAdminHtml(), 'text/html; charset=utf-8', ADMIN_SECURITY_HEADERS);
       }
 
       if (pathname === '/admin/prompt') {
@@ -560,4 +593,10 @@ function createGatewayServer(settings) {
   return server;
 }
 
-module.exports = { createGatewayHandler, createGatewayServer, VERSION };
+module.exports = {
+  createGatewayHandler,
+  createGatewayServer,
+  inferBaseUrl,
+  isValidHostHeader,
+  VERSION,
+};

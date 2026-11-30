@@ -8,10 +8,9 @@ const { validateNickname } = require('./models');
 
 function safeTokenEqual(provided, expected) {
   if (!provided || !expected) return false;
-  const a = Buffer.from(String(provided), 'utf-8');
-  const b = Buffer.from(String(expected), 'utf-8');
-  if (a.length !== b.length) return false;
-  return crypto.timingSafeEqual(a, b);
+  const ha = crypto.createHash('sha256').update(String(provided), 'utf-8').digest();
+  const hb = crypto.createHash('sha256').update(String(expected), 'utf-8').digest();
+  return crypto.timingSafeEqual(ha, hb);
 }
 
 function globToRegExp(pattern) {
@@ -21,8 +20,13 @@ function globToRegExp(pattern) {
     const ch = pattern[i];
     if (ch === '*') {
       if (pattern[i + 1] === '*') {
-        re += '.*';
-        i += 2;
+        if (pattern[i + 2] === '/') {
+          re += '(?:.*/)?';
+          i += 3;
+        } else {
+          re += '.*';
+          i += 2;
+        }
       } else {
         re += '[^/]*';
         i += 1;
@@ -100,8 +104,9 @@ function parsePatchKeysJson(text) {
       const entry = normalizeEntry(nick, spec);
       if (entry) out.push(entry);
     }
+    return out;
   }
-  return out;
+  throw new Error('patch keys JSON must be an object or array');
 }
 
 /**
@@ -109,7 +114,7 @@ function parsePatchKeysJson(text) {
  * Supported line formats:
  *   alice=sk_aaa
  *   alice=sk_aaa owner/repo1,owner/repo2
- *   bob:sk_bbb owner/repo1
+ *   bob:sk_bbb owner/repo1 # trailing comment
  */
 function parsePatchKeysText(text) {
   const out = [];
@@ -123,7 +128,8 @@ function parsePatchKeysText(text) {
     if (sepIdx <= 0) continue;
     const nick = pair.slice(0, sepIdx).trim();
     const key = pair.slice(sepIdx + 1).trim();
-    const repos = rest ? normalizeRepos(rest.replace(/^#.*$/, '').trim()) : [];
+    const repoPart = rest ? rest.replace(/#.*$/, '').trim() : '';
+    const repos = repoPart ? normalizeRepos(repoPart) : [];
     const entry = normalizeEntry(nick, { key, repos });
     if (entry) out.push(entry);
   }
@@ -134,6 +140,7 @@ function parsePatchKeysText(text) {
  * Parse inline PATCH_KEYS env value:
  *   - JSON object/array string if it starts with `{` or `[`
  *   - Otherwise comma-separated `nick=key` pairs (e.g. `alice=sk_aaa,bob=sk_bbb`)
+ * Throws on invalid/unparseable non-empty input (fail-closed).
  */
 function parseInlinePatchKeys(raw) {
   if (!raw) return [];
@@ -150,8 +157,8 @@ function parseInlinePatchKeys(raw) {
   if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
     try {
       return parsePatchKeysJson(trimmed);
-    } catch {
-      return [];
+    } catch (err) {
+      throw new Error(`failed to parse inline PATCH_KEYS JSON: ${err.message}`);
     }
   }
   const out = [];
@@ -159,11 +166,16 @@ function parseInlinePatchKeys(raw) {
     const item = part.trim();
     if (!item) continue;
     const sepIdx = item.indexOf('=') >= 0 ? item.indexOf('=') : item.indexOf(':');
-    if (sepIdx <= 0) continue;
+    if (sepIdx <= 0) {
+      throw new Error(`invalid inline PATCH_KEYS entry (missing '=' or ':'): '${item}'`);
+    }
     const nick = item.slice(0, sepIdx).trim();
     const key = item.slice(sepIdx + 1).trim();
     const entry = normalizeEntry(nick, key);
-    if (entry) out.push(entry);
+    if (!entry) {
+      throw new Error(`invalid inline PATCH_KEYS entry for nickname '${nick}'`);
+    }
+    out.push(entry);
   }
   return out;
 }
@@ -174,9 +186,17 @@ class PatchKeyStore {
     this.sharedKey = String(sharedKey || '').trim();
     this.adminToken = String(adminToken || '').trim();
     this.authRequired = Boolean(authRequired);
+    this._hasInlineKeysConfigured = Array.isArray(inlineKeys)
+      ? inlineKeys.length > 0
+      : (inlineKeys && typeof inlineKeys === 'object'
+        ? Object.keys(inlineKeys).length > 0
+        : Boolean(String(inlineKeys || '').trim()));
+    this._keysConfigured = Boolean(this.keysFile) || this._hasInlineKeysConfigured;
     this._inlineEntries = parseInlinePatchKeys(inlineKeys);
     this._fileSig = null;
     this._fileEntries = [];
+    this._fileLoadedOnce = false;
+    this._fileLoadError = null;
     this._loadFile();
   }
 
@@ -189,21 +209,24 @@ class PatchKeyStore {
       const st = fs.statSync(this.keysFile);
       const sig = `${st.mtimeMs}:${st.size}`;
       if (sig === this._fileSig) return;
-      this._fileSig = sig;
       const text = fs.readFileSync(this.keysFile, 'utf-8');
       const trimmed = text.trim();
+      let parsed;
       if (!trimmed) {
-        this._fileEntries = [];
-        return;
-      }
-      if (this.keysFile.toLowerCase().endsWith('.json') || trimmed.startsWith('{') || trimmed.startsWith('[')) {
-        this._fileEntries = parsePatchKeysJson(trimmed);
+        parsed = [];
+      } else if (this.keysFile.toLowerCase().endsWith('.json') || trimmed.startsWith('{') || trimmed.startsWith('[')) {
+        parsed = parsePatchKeysJson(trimmed);
       } else {
-        this._fileEntries = parsePatchKeysText(text);
+        parsed = parsePatchKeysText(text);
       }
-    } catch {
-      this._fileSig = null;
-      this._fileEntries = [];
+      this._fileEntries = parsed;
+      this._fileSig = sig;
+      this._fileLoadedOnce = true;
+      this._fileLoadError = null;
+    } catch (err) {
+      // Fail-closed: NEVER clear last known good _fileEntries on reload error
+      this._fileLoadError = err.message || String(err);
+      console.error(`[git-gateway] failed to load patch keys file (${this._fileLoadError})`);
     }
   }
 
@@ -217,17 +240,18 @@ class PatchKeyStore {
   }
 
   isEnabled() {
-    return this.authRequired || Boolean(this.sharedKey) || this.getEntries().length > 0;
+    return this.authRequired || Boolean(this.sharedKey) || this._keysConfigured || this.getEntries().length > 0;
   }
 
   info() {
     const entries = this.getEntries();
     return {
-      enabled: this.authRequired || Boolean(this.sharedKey) || entries.length > 0,
+      enabled: this.authRequired || Boolean(this.sharedKey) || this._keysConfigured || entries.length > 0,
       required: this.authRequired,
       shared_key_configured: Boolean(this.sharedKey),
       keys_count: entries.length,
-      keys_file: this.keysFile,
+      keys_file_configured: Boolean(this.keysFile),
+      keys_file_error: this._fileLoadError ? true : false,
     };
   }
 
@@ -253,12 +277,20 @@ class PatchKeyStore {
     const entries = this.getEntries();
     const hasSharedKey = Boolean(this.sharedKey);
     if (entries.length === 0 && !hasSharedKey) {
-      if (this.authRequired) {
+      if (this.keysFile && !this._fileLoadedOnce) {
+        return {
+          ok: false,
+          status: 503,
+          error: 'patch auth keys unavailable',
+          detail: 'configured patch keys file could not be loaded (fail-closed)',
+        };
+      }
+      if (this.authRequired || this._keysConfigured) {
         return {
           ok: false,
           status: 503,
           error: 'patch auth required',
-          detail: 'PATCH_AUTH_REQUIRED is enabled, but no PATCH_API_KEY or contributor keys are configured',
+          detail: 'patch authentication is configured or required, but no valid keys are currently loaded',
         };
       }
       return { ok: true, mode: 'open', nickname: null };

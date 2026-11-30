@@ -1,6 +1,8 @@
 // src/githubClient.js — Zero-dependency GitHub REST API v3 client using native fetch
 'use strict';
 
+const net = require('net');
+
 const ANSI_ESCAPE_RE = /\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])/g;
 const FAILURE_CONCLUSIONS = new Set(['failure', 'timed_out', 'cancelled', 'action_required', 'startup_failure']);
 const SUCCESS_CONCLUSIONS = new Set(['success', 'neutral', 'skipped']);
@@ -23,6 +25,92 @@ function tailLines(text, maxLines) {
   if (lines.length <= maxLines) return text;
   const omitted = lines.length - maxLines;
   return `... (${omitted} earlier lines omitted; pass ?tail=0 for full log) ...\n` + lines.slice(-maxLines).join('\n');
+}
+
+function isPrivateOrMetadataHost(hostname) {
+  const host = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
+  if (!host) return true;
+  if (
+    host === 'localhost' ||
+    host.endsWith('.localhost') ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal') ||
+    host === 'metadata.google.internal' ||
+    host === 'metadata'
+  ) {
+    return true;
+  }
+  const ipVer = net.isIP(host);
+  if (ipVer === 4) {
+    const parts = host.split('.').map(Number);
+    const [a, b] = parts;
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 169 && b === 254) return true; // link-local / cloud metadata
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT
+    if (a >= 224) return true;
+    return false;
+  }
+  if (ipVer === 6) {
+    if (host === '::' || host === '::1') return true;
+    if (host.startsWith('fc') || host.startsWith('fd')) return true; // ULA
+    if (host.startsWith('fe8') || host.startsWith('fe9') || host.startsWith('fea') || host.startsWith('feb')) return true; // link-local
+    if (host.startsWith('::ffff:')) {
+      const mapped = host.slice('::ffff:'.length);
+      if (net.isIP(mapped) === 4) return isPrivateOrMetadataHost(mapped);
+    }
+    return false;
+  }
+  return false;
+}
+
+function isAllowedLogRedirectUrl(rawLocation, githubApiBase) {
+  let target;
+  let apiBase;
+  try {
+    target = new URL(rawLocation);
+    apiBase = new URL(githubApiBase);
+  } catch {
+    return false;
+  }
+
+  const targetHost = target.hostname.toLowerCase();
+  const apiHost = apiBase.hostname.toLowerCase();
+
+  // Allow local test loopback ONLY when githubApiBase itself is on 127.0.0.1
+  if (target.protocol === 'http:') {
+    return (
+      targetHost === '127.0.0.1' &&
+      apiHost === '127.0.0.1' &&
+      target.origin === apiBase.origin
+    );
+  }
+
+  if (target.protocol !== 'https:') return false;
+
+  // Allow same-origin with githubApiBase (unless private/metadata when apiBase is not loopback)
+  if (target.origin === apiBase.origin) {
+    if (targetHost === '127.0.0.1') return true;
+    return !isPrivateOrMetadataHost(targetHost);
+  }
+
+  // Reject any private, loopback, or metadata IP/host
+  if (isPrivateOrMetadataHost(targetHost)) return false;
+
+  // Must match trusted GitHub log storage domains
+  if (
+    targetHost.endsWith('.blob.core.windows.net') ||
+    targetHost.endsWith('.githubusercontent.com')
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
+function repoApiPrefix(owner, repo) {
+  return `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`;
 }
 
 class GitHubClient {
@@ -58,6 +146,7 @@ class GitHubClient {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), timeoutMs);
     let resp;
+    let text = '';
     try {
       resp = await fetch(url.toString(), {
         method,
@@ -66,14 +155,22 @@ class GitHubClient {
         redirect: 'manual',
         signal: ctrl.signal,
       });
+
+      if (resp.status >= 300 && resp.status < 400) {
+        // Consume/cancel body before throwing
+        try { await resp.body?.cancel(); } catch { /* ignore */ }
+        throw new GitHubAPIError(502, `Unexpected GitHub API redirect (${resp.status})`);
+      }
+
+      text = await resp.text();
     } catch (err) {
+      if (err instanceof GitHubAPIError) throw err;
       throw new GitHubAPIError(502, `GitHub network error: ${err.message}`);
     } finally {
       clearTimeout(timer);
     }
 
     if (resp.status >= 400) {
-      const text = await resp.text().catch(() => '');
       let detail = text.slice(0, 500);
       try {
         const payload = JSON.parse(text);
@@ -86,11 +183,17 @@ class GitHubClient {
       }
       throw new GitHubAPIError(resp.status, detail);
     }
-    return resp;
+
+    return {
+      status: resp.status,
+      headers: resp.headers,
+      text: async () => text,
+      json: async () => JSON.parse(text),
+    };
   }
 
   async _findOpenPr(owner, repo, headBranch, baseBranch) {
-    const resp = await this._request('GET', `/repos/${owner}/${repo}/pulls`, {
+    const resp = await this._request('GET', `${repoApiPrefix(owner, repo)}/pulls`, {
       params: { state: 'open', head: `${owner}:${headBranch}`, base: baseBranch, per_page: 5 },
     });
     const prs = await resp.json();
@@ -105,7 +208,7 @@ class GitHubClient {
     if (found) return { prNumber: found.number, prUrl: found.url, reused: true };
 
     try {
-      const created = await this._request('POST', `/repos/${owner}/${repo}/pulls`, {
+      const created = await this._request('POST', `${repoApiPrefix(owner, repo)}/pulls`, {
         jsonBody: { title, head: headBranch, base: baseBranch, body },
       });
       const pr = await created.json();
@@ -127,7 +230,7 @@ class GitHubClient {
     const perPage = nickPrefix ? 100 : capped;
 
     for (let page = 1; page <= maxPages; page++) {
-      const resp = await this._request('GET', `/repos/${owner}/${repo}/pulls`, {
+      const resp = await this._request('GET', `${repoApiPrefix(owner, repo)}/pulls`, {
         params: { state, per_page: perPage, page, base: baseBranch || undefined },
       });
       const items = await resp.json();
@@ -155,12 +258,12 @@ class GitHubClient {
   }
 
   async getPr(owner, repo, prNumber) {
-    const resp = await this._request('GET', `/repos/${owner}/${repo}/pulls/${prNumber}`);
+    const resp = await this._request('GET', `${repoApiPrefix(owner, repo)}/pulls/${encodeURIComponent(String(prNumber))}`);
     return resp.json();
   }
 
   async getCommitCheckRuns(owner, repo, sha) {
-    const resp = await this._request('GET', `/repos/${owner}/${repo}/commits/${sha}/check-runs`, {
+    const resp = await this._request('GET', `${repoApiPrefix(owner, repo)}/commits/${encodeURIComponent(String(sha))}/check-runs`, {
       params: { per_page: 100 },
     });
     const data = await resp.json();
@@ -185,7 +288,7 @@ class GitHubClient {
   }
 
   async getWorkflowJobsForSha(owner, repo, sha) {
-    const runsResp = await this._request('GET', `/repos/${owner}/${repo}/actions/runs`, {
+    const runsResp = await this._request('GET', `${repoApiPrefix(owner, repo)}/actions/runs`, {
       params: { head_sha: sha, per_page: 30 },
     });
     const runsData = await runsResp.json();
@@ -194,7 +297,7 @@ class GitHubClient {
     const allJobs = [];
     for (const run of latestRuns) {
       if (!run.id) continue;
-      const jobsResp = await this._request('GET', `/repos/${owner}/${repo}/actions/runs/${run.id}/jobs`, {
+      const jobsResp = await this._request('GET', `${repoApiPrefix(owner, repo)}/actions/runs/${encodeURIComponent(String(run.id))}/jobs`, {
         params: { per_page: 100 },
       });
       const jobsData = await jobsResp.json();
@@ -205,54 +308,58 @@ class GitHubClient {
     return allJobs;
   }
 
-  async _downloadBoundedText(url, headers, maxBytes) {
+  async _downloadBoundedText(url, headers, maxBytes, timeoutMs = 45000) {
     const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 45000);
-    let resp;
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
     try {
-      resp = await fetch(url, { method: 'GET', headers, redirect: 'manual', signal: ctrl.signal });
+      const resp = await fetch(url, { method: 'GET', headers, redirect: 'manual', signal: ctrl.signal });
+
+      if ([301, 302, 303, 307, 308].includes(resp.status)) {
+        try { await resp.body?.cancel(); } catch { /* ignore */ }
+        return { status: resp.status, text: '', location: resp.headers.get('location') };
+      }
+
+      const chunks = [];
+      let total = 0;
+      let truncated = false;
+      if (resp.body) {
+        for await (const chunk of resp.body) {
+          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          const remaining = maxBytes - total;
+          if (remaining <= 0) {
+            truncated = true;
+            break;
+          }
+          if (buf.length > remaining) {
+            chunks.push(buf.subarray(0, remaining));
+            total += remaining;
+            truncated = true;
+            break;
+          }
+          chunks.push(buf);
+          total += buf.length;
+        }
+      }
+      let text = Buffer.concat(chunks).toString('utf-8');
+      if (truncated) text += `\n... (log truncated at ${maxBytes} bytes limit) ...\n`;
+      return { status: resp.status, text, location: null };
     } catch (err) {
+      if (err instanceof GitHubAPIError) throw err;
       throw new GitHubAPIError(502, `GitHub log fetch network error: ${err.message}`);
     } finally {
       clearTimeout(timer);
     }
-
-    if ([301, 302, 303, 307, 308].includes(resp.status)) {
-      return { status: resp.status, text: '', location: resp.headers.get('location') };
-    }
-
-    const chunks = [];
-    let total = 0;
-    let truncated = false;
-    if (resp.body) {
-      for await (const chunk of resp.body) {
-        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-        const remaining = maxBytes - total;
-        if (remaining <= 0) {
-          truncated = true;
-          break;
-        }
-        if (buf.length > remaining) {
-          chunks.push(buf.subarray(0, remaining));
-          total += remaining;
-          truncated = true;
-          break;
-        }
-        chunks.push(buf);
-        total += buf.length;
-      }
-    }
-    let text = Buffer.concat(chunks).toString('utf-8');
-    if (truncated) text += `\n... (log truncated at ${maxBytes} bytes limit) ...\n`;
-    return { status: resp.status, text, location: null };
   }
 
   async getJobLogs(owner, repo, jobId, { tail = 200 } = {}) {
-    const url = `${this.settings.githubApiBase}/repos/${owner}/${repo}/actions/jobs/${jobId}/logs`;
+    const url = `${this.settings.githubApiBase}${repoApiPrefix(owner, repo)}/actions/jobs/${encodeURIComponent(String(jobId))}/logs`;
     const maxBytes = this.settings.maxLogBytes;
     let { status, text, location } = await this._downloadBoundedText(url, this._headers(), maxBytes);
     if ([301, 302, 303, 307, 308].includes(status)) {
       if (!location) throw new GitHubAPIError(502, 'missing redirect location for job logs');
+      if (!isAllowedLogRedirectUrl(location, this.settings.githubApiBase)) {
+        throw new GitHubAPIError(502, 'blocked untrusted redirect location for job logs');
+      }
       // Never forward GitHub Authorization token to external pre-signed blob URLs
       ({ status, text } = await this._downloadBoundedText(location, { 'User-Agent': 'git-gateway/3.0-node' }, maxBytes));
     }
@@ -392,4 +499,11 @@ class GitHubClient {
   }
 }
 
-module.exports = { GitHubClient, GitHubAPIError, stripAnsi, tailLines };
+module.exports = {
+  GitHubClient,
+  GitHubAPIError,
+  stripAnsi,
+  tailLines,
+  isAllowedLogRedirectUrl,
+  isPrivateOrMetadataHost,
+};

@@ -20,11 +20,10 @@ function buildTemplateVars(settings, baseUrl, repoPath, owner, repo) {
 }
 
 function applyTemplate(text, variables) {
-  let rendered = String(text || '');
-  for (const [k, v] of Object.entries(variables)) {
-    rendered = rendered.split(`{{${k}}}`).join(v);
-  }
-  return rendered;
+  const vars = variables || {};
+  return String(text || '').replace(/\{\{([A-Z0-9_]+)\}\}/g, (match, key) =>
+    Object.prototype.hasOwnProperty.call(vars, key) ? String(vars[key]) : match
+  );
 }
 
 function renderAgentLanding(settings, store, baseUrl, repoPath, owner, repo) {

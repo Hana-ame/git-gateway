@@ -11,7 +11,11 @@ const DIFF_GIT_RE = /^diff --git (?:"?a\/(.+?)"?) (?:"?b\/(.+?)"?)$/;
 const PLUS_FILE_RE = /^\+\+\+ (?:"?(?:b\/)?(.+?)"?)$/;
 const MINUS_FILE_RE = /^--- (?:"?(?:a\/)?(.+?)"?)$/;
 const RENAME_RE = /^(?:rename|copy) (?:from|to) (?:"?(.+?)"?)$/;
+const MODE_LINE_RE = /^(?:new file mode|deleted file mode|old mode|new mode)\s+(\d{6})\s*$/;
+const INDEX_MODE_RE = /^index\s+[0-9a-fA-F]+\.\.[0-9a-fA-F]+\s+(\d{6})\s*$/;
+const SUBPROJECT_RE = /^[+-]Subproject commit [0-9a-fA-F]{7,40}\s*$/;
 const BASE_COMMIT_TRAILER_RE = /^base-commit:\s*([0-9a-fA-F]{7,40})\s*$/m;
+const GITHUB_TOKEN_RE = /\b(?:gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+)\b/g;
 
 class PatchValidationError extends Error {
   constructor(statusCode, error, detail = '') {
@@ -92,19 +96,52 @@ function extractTouchedPaths(patchText) {
   return Array.from(paths).sort();
 }
 
+function extractSpecialModes(patchText) {
+  const symlinkPaths = new Set();
+  const gitlinkPaths = new Set();
+  let currentPath = null;
+  for (const line of String(patchText || '').split(/\r?\n/)) {
+    const diffMatch = DIFF_GIT_RE.exec(line);
+    if (diffMatch) {
+      currentPath = stripAbPrefix(diffMatch[2]);
+      continue;
+    }
+    const modeMatch = MODE_LINE_RE.exec(line) || INDEX_MODE_RE.exec(line);
+    if (modeMatch) {
+      const mode = modeMatch[1];
+      if (mode === '120000') symlinkPaths.add(currentPath || '(unknown)');
+      if (mode === '160000') gitlinkPaths.add(currentPath || '(unknown)');
+      continue;
+    }
+    if (SUBPROJECT_RE.test(line)) {
+      gitlinkPaths.add(currentPath || '(unknown)');
+    }
+  }
+  return {
+    symlinkPaths: Array.from(symlinkPaths).sort(),
+    gitlinkPaths: Array.from(gitlinkPaths).sort(),
+  };
+}
+
 function detectBaseCommit(patchText) {
   const m = BASE_COMMIT_TRAILER_RE.exec(String(patchText || ''));
   return m && COMMIT_SHA_RE.test(m[1]) ? m[1] : null;
 }
 
-function sanitizeGitError(raw) {
+function sanitizeGitError(raw, currentToken = '') {
+  const tok = String(currentToken || '').trim();
+  const basicTok = tok ? Buffer.from(`x-access-token:${tok}`, 'utf-8').toString('base64') : '';
   const lines = String(raw || '')
     .split(/\r?\n/)
-    .map((line) =>
-      line
+    .map((line) => {
+      let s = line
         .replace(/Authorization:\s*\S+\s*\S*/gi, 'Authorization: [REDACTED]')
-        .replace(/(\/tmp|\/var\/tmp|[A-Za-z]:\\[^\s'" ]*Temp)[^\s'" ]*/gi, '<temp>')
-    );
+        .replace(GITHUB_TOKEN_RE, '[REDACTED_TOKEN]')
+        .replace(/(\/tmp|\/var\/tmp|[A-Za-z]:\\[^\s'" ]*Temp)[^\s'" ]*/gi, '<temp>');
+      if (tok) s = s.split(tok).join('[REDACTED_TOKEN]');
+      if (basicTok) s = s.split(basicTok).join('[REDACTED_TOKEN]');
+      return s;
+    });
   const text = lines.join('\n').trim();
   return text ? text.slice(0, 600) : 'git operation failed';
 }
@@ -114,11 +151,28 @@ class GitPatchEngine {
     this.settings = settings;
     this.workDir = path.join(settings.tempDir, 'work');
     fs.mkdirSync(this.workDir, { recursive: true });
+    this._cleanupStaleWorkDirs();
     this._repoChains = new Map();
   }
 
+  _cleanupStaleWorkDirs() {
+    try {
+      for (const entry of fs.readdirSync(this.workDir)) {
+        if (entry.startsWith('ggw-req-')) {
+          fs.rmSync(path.join(this.workDir, entry), { recursive: true, force: true });
+        }
+      }
+    } catch {
+      // ignore cleanup errors on startup
+    }
+  }
+
+  _sanitizeError(raw) {
+    return sanitizeGitError(raw, this.settings.resolveGithubToken());
+  }
+
   _withRepoLock(owner, repo, fn) {
-    const key = `${owner}/${repo}`;
+    const key = `${owner}/${repo}`.toLowerCase();
     const prev = this._repoChains.get(key) || Promise.resolve();
     const next = prev.catch(() => {}).then(fn);
     this._repoChains.set(key, next);
@@ -129,21 +183,33 @@ class GitPatchEngine {
   }
 
   _remoteUrl(owner, repo) {
-    return `${this.settings.githubWebBase}/${owner}/${repo}.git`;
+    return `${this.settings.githubWebBase}/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}.git`;
   }
 
   _gitEnv({ withAuth = false, extraEnv = null } = {}) {
     const env = { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_ASKPASS: 'echo' };
+    let count = Number.parseInt(env.GIT_CONFIG_COUNT || '0', 10) || 0;
+    const addConfig = (key, value) => {
+      env[`GIT_CONFIG_KEY_${count}`] = key;
+      env[`GIT_CONFIG_VALUE_${count}`] = value;
+      count += 1;
+    };
+
+    // Hardening against untrusted repo hooks, fsmonitor, ext protocol, and symlinks
+    addConfig('core.hooksPath', '/dev/null');
+    addConfig('core.fsmonitor', 'false');
+    addConfig('protocol.ext.allow', 'never');
+    addConfig('core.symlinks', 'false');
+
     if (withAuth) {
       const tok = this.settings.resolveGithubToken();
       if (tok) {
         const encoded = Buffer.from(`x-access-token:${tok}`, 'utf-8').toString('base64');
-        const count = Number.parseInt(env.GIT_CONFIG_COUNT || '0', 10) || 0;
-        env[`GIT_CONFIG_KEY_${count}`] = 'http.extraHeader';
-        env[`GIT_CONFIG_VALUE_${count}`] = `Authorization: Basic ${encoded}`;
-        env.GIT_CONFIG_COUNT = String(count + 1);
+        addConfig('http.extraHeader', `Authorization: Basic ${encoded}`);
       }
     }
+    env.GIT_CONFIG_COUNT = String(count);
+
     if (extraEnv) Object.assign(env, extraEnv);
     return env;
   }
@@ -185,16 +251,19 @@ class GitPatchEngine {
 
   async _tryApply(workdir, patchFile, useThreeWay = false) {
     const args = ['apply', '--whitespace=nowarn'];
-    if (useThreeWay) args.push('--3way');
-    const check = await this._runGit([...args, '--check', patchFile], { cwd: workdir });
-    if (check.code !== 0 && !useThreeWay) return { ok: false, err: check.output.trim() };
-    const applied = await this._runGit([...args, patchFile], { cwd: workdir });
+    if (useThreeWay) {
+      const applied = await this._runGit([...args, '--3way', '--', patchFile], { cwd: workdir });
+      return { ok: applied.code === 0, err: applied.output.trim() };
+    }
+    const check = await this._runGit([...args, '--check', '--', patchFile], { cwd: workdir });
+    if (check.code !== 0) return { ok: false, err: check.output.trim() };
+    const applied = await this._runGit([...args, '--', patchFile], { cwd: workdir });
     return { ok: applied.code === 0, err: applied.output.trim() };
   }
 
   async _verifyTreeSecurity(workdir, baseTreeRef, newTree) {
     const { code, stdout } = await this._runGit(
-      ['diff-tree', '-r', '--raw', '-z', '--no-renames', baseTreeRef, newTree],
+      ['diff-tree', '-r', '--raw', '-z', '--no-renames', baseTreeRef, newTree, '--'],
       { cwd: workdir, binary: true }
     );
     if (code !== 0) {
@@ -214,6 +283,7 @@ class GitPatchEngine {
 
     const blockedHits = new Set();
     const symlinkHits = new Set();
+    const gitlinkHits = new Set();
     for (let i = 0; i + 1 < tokens.length; i += 2) {
       const meta = tokens[i];
       const pathBuf = tokens[i + 1];
@@ -222,8 +292,13 @@ class GitPatchEngine {
       if (this.settings.isPatchPathBlocked(pathStr)) blockedHits.add(pathStr);
 
       const parts = meta.toString('ascii').replace(/^:/, '').split(/\s+/);
-      if (parts.length >= 2 && !this.settings.allowSymlinkPatches) {
-        if (parts[0] === '120000' || parts[1] === '120000') symlinkHits.add(pathStr);
+      if (parts.length >= 2) {
+        if (!this.settings.allowSymlinkPatches && (parts[0] === '120000' || parts[1] === '120000')) {
+          symlinkHits.add(pathStr);
+        }
+        if (parts[0] === '160000' || parts[1] === '160000') {
+          gitlinkHits.add(pathStr);
+        }
       }
     }
 
@@ -241,16 +316,38 @@ class GitPatchEngine {
         `symlink paths: ${Array.from(symlinkHits).sort().join(', ')}`
       );
     }
+    if (gitlinkHits.size > 0) {
+      throw new PatchValidationError(
+        403,
+        'gitlink (submodule) modifications are blocked for security',
+        `gitlink paths: ${Array.from(gitlinkHits).sort().join(', ')}`
+      );
+    }
   }
 
   async applyAndPush(owner, repo, { nickname, baseBranch, baseCommit, message, patchText, patchMode = 'auto' }) {
     const t0 = Date.now();
 
-    // 1. Fast-fail pre-apply security check
+    // 1. Fast-fail pre-apply security check (paths, symlinks, gitlinks)
     const touched = extractTouchedPaths(patchText);
     const preBlocked = touched.filter((p) => this.settings.isPatchPathBlocked(p));
     if (preBlocked.length > 0) {
       throw new PatchValidationError(403, 'patch modifies protected paths', `blocked paths: ${preBlocked.join(', ')}`);
+    }
+    const { symlinkPaths, gitlinkPaths } = extractSpecialModes(patchText);
+    if (!this.settings.allowSymlinkPatches && symlinkPaths.length > 0) {
+      throw new PatchValidationError(
+        403,
+        'symlink modifications are blocked for security',
+        `symlink paths: ${symlinkPaths.join(', ')}`
+      );
+    }
+    if (gitlinkPaths.length > 0) {
+      throw new PatchValidationError(
+        403,
+        'gitlink (submodule) modifications are blocked for security',
+        `gitlink paths: ${gitlinkPaths.join(', ')}`
+      );
     }
 
     const targetBranch = buildAgentBranch(nickname, baseBranch);
@@ -264,11 +361,11 @@ class GitPatchEngine {
       const patchFile = path.join(tmpRoot, 'submit.patch');
 
       try {
-        const cloneRes = await this._runGit(['clone', '--bare', this._remoteUrl(owner, repo), bareDir], {
+        const cloneRes = await this._runGit(['clone', '--bare', '--', this._remoteUrl(owner, repo), bareDir], {
           withAuth: true,
         });
         if (cloneRes.code !== 0) {
-          throw new PatchValidationError(502, 'upstream clone failed', sanitizeGitError(cloneRes.output));
+          throw new PatchValidationError(502, 'upstream clone failed', this._sanitizeError(cloneRes.output));
         }
 
         const baseBranchSha =
@@ -293,9 +390,9 @@ class GitPatchEngine {
         await fsp.writeFile(patchFile, normalized, 'utf-8');
 
         const startSha = patchMode === 'cumulative' ? resolvedBaseSha : (existingTargetSha || resolvedBaseSha);
-        const wtRes = await this._runGit(['worktree', 'add', '--detach', workdir, startSha], { cwd: bareDir });
+        const wtRes = await this._runGit(['worktree', 'add', '--detach', '--', workdir, startSha], { cwd: bareDir });
         if (wtRes.code !== 0) {
-          throw new PatchValidationError(500, 'failed to create worktree', sanitizeGitError(wtRes.output));
+          throw new PatchValidationError(500, 'failed to create worktree', this._sanitizeError(wtRes.output));
         }
 
         let appliedOnExisting = false;
@@ -310,7 +407,7 @@ class GitPatchEngine {
             if (r.ok) {
               appliedOnExisting = true;
             } else if (patchMode === 'incremental') {
-              throw new PatchValidationError(400, 'incremental patch does not apply cleanly on existing branch', sanitizeGitError(r.err));
+              throw new PatchValidationError(400, 'incremental patch does not apply cleanly on existing branch', this._sanitizeError(r.err));
             } else {
               await this._runGit(['reset', '--hard', resolvedBaseSha], { cwd: workdir });
               await this._runGit(['clean', '-fdq'], { cwd: workdir });
@@ -321,7 +418,7 @@ class GitPatchEngine {
                 r = await this._tryApply(workdir, patchFile, true);
               }
               if (!r.ok) {
-                throw new PatchValidationError(400, 'patch does not apply cleanly', sanitizeGitError(r.err));
+                throw new PatchValidationError(400, 'patch does not apply cleanly', this._sanitizeError(r.err));
               }
             }
           }
@@ -333,14 +430,17 @@ class GitPatchEngine {
             r = await this._tryApply(workdir, patchFile, true);
           }
           if (!r.ok) {
-            throw new PatchValidationError(400, 'patch does not apply cleanly', sanitizeGitError(r.err));
+            throw new PatchValidationError(400, 'patch does not apply cleanly', this._sanitizeError(r.err));
           }
         }
 
-        await this._runGit(['add', '-A'], { cwd: workdir });
+        const addRes = await this._runGit(['add', '-A'], { cwd: workdir });
+        if (addRes.code !== 0) {
+          throw new PatchValidationError(500, 'git add failed', this._sanitizeError(addRes.output));
+        }
         const treeRes = await this._runGit(['write-tree'], { cwd: workdir });
         if (treeRes.code !== 0) {
-          throw new PatchValidationError(500, 'git write-tree failed', sanitizeGitError(treeRes.output));
+          throw new PatchValidationError(500, 'git write-tree failed', this._sanitizeError(treeRes.output));
         }
         const newTree = treeRes.output.trim();
         const parentSha = existingTargetSha || resolvedBaseSha;
@@ -381,16 +481,16 @@ class GitPatchEngine {
           },
         });
         if (commitRes.code !== 0) {
-          throw new PatchValidationError(500, 'git commit-tree failed', sanitizeGitError(commitRes.output));
+          throw new PatchValidationError(500, 'git commit-tree failed', this._sanitizeError(commitRes.output));
         }
         const newSha = commitRes.output.trim();
 
-        const pushRes = await this._runGit(['push', 'origin', `${newSha}:refs/heads/${targetBranch}`], {
+        const pushRes = await this._runGit(['push', '--', 'origin', `${newSha}:refs/heads/${targetBranch}`], {
           cwd: bareDir,
           withAuth: true,
         });
         if (pushRes.code !== 0) {
-          throw new PatchValidationError(502, 'push to upstream failed', sanitizeGitError(pushRes.output));
+          throw new PatchValidationError(502, 'push to upstream failed', this._sanitizeError(pushRes.output));
         }
 
         return {
@@ -414,5 +514,7 @@ module.exports = {
   PatchValidationError,
   decodeGitCQuoted,
   extractTouchedPaths,
+  extractSpecialModes,
   detectBaseCommit,
+  sanitizeGitError,
 };

@@ -8,6 +8,16 @@ const posix = path.posix;
 const { execFileSync } = require('child_process');
 const { PatchKeyStore } = require('./patchAuth');
 
+// Strict validation for GitHub owner and repo path segments:
+// must start with alphanumeric, max 100 chars, only [A-Za-z0-9._-], never "." or "..".
+const REPO_SEGMENT_RE = /^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,99})$/;
+
+function isValidRepoSegment(seg) {
+  if (typeof seg !== 'string') return false;
+  if (seg === '.' || seg === '..') return false;
+  return REPO_SEGMENT_RE.test(seg);
+}
+
 // Paths a patch may never touch, enforced both before applying the patch and
 // again as a post-apply `git diff-tree` cross-check.
 //
@@ -18,20 +28,24 @@ const { PatchKeyStore } = require('./patchAuth');
 //   - rewrites `.git/hooks/*` so a later local operation executes it, or
 //   - flips `.gitattributes` to make a file run as a filter/diff driver, or
 //   - points Git LFS at an attacker-controlled endpoint via `.lfsconfig`.
-// These entry points are therefore blocked as well.
+// These entry points are therefore blocked as well (at root and any nested path).
 const DEFAULT_BLOCKED_PATHS = [
   '.github/workflows/*',
   '.github/workflows/**',
   '.github/actions/*',
   '.github/actions/**',
-  // Indirect CI-execution surface.
+  // Indirect CI-execution surface (root & nested).
   '.gitmodules',
   '.gitmodules/**',
+  '**/.gitmodules',
   '.git/hooks/**',
   '.git/config',
+  '**/.git/**',
   '.gitattributes',
+  '**/.gitattributes',
   '.lfsconfig',
   '.lfsconfig/**',
+  '**/.lfsconfig',
 ];
 
 function parseBoolEnv(name, defaultVal = false) {
@@ -76,7 +90,7 @@ function parseIntEnv(name, defaultVal) {
   return Number.isFinite(n) ? n : defaultVal;
 }
 
-/** Convert a glob/fnmatch pattern (with * ? ** [abc]) to a RegExp. */
+/** Convert a glob/fnmatch pattern (with * ? ** [abc]) to a RegExp. `*` does NOT cross `/`. */
 function globToRegExp(pattern) {
   let re = '^';
   let i = 0;
@@ -84,8 +98,13 @@ function globToRegExp(pattern) {
     const ch = pattern[i];
     if (ch === '*') {
       if (pattern[i + 1] === '*') {
-        re += '.*';
-        i += 2;
+        if (pattern[i + 2] === '/') {
+          re += '(?:.*/)?';
+          i += 3;
+        } else {
+          re += '.*';
+          i += 2;
+        }
       } else {
         re += '[^/]*';
         i += 1;
@@ -117,34 +136,8 @@ function globToRegExp(pattern) {
 }
 
 function fnmatchCase(str, pattern) {
-  // Match Python fnmatch.fnmatchcase semantics where * matches across / too
-  let re = '^';
-  let i = 0;
-  while (i < pattern.length) {
-    const ch = pattern[i];
-    if (ch === '*') {
-      re += '.*';
-    } else if (ch === '?') {
-      re += '.';
-    } else if (ch === '[') {
-      const close = pattern.indexOf(']', i + 1);
-      if (close > i + 1) {
-        let cls = pattern.slice(i + 1, close);
-        if (cls.startsWith('!')) cls = '^' + cls.slice(1);
-        re += '[' + cls + ']';
-        i = close + 1;
-        continue;
-      }
-      re += '\\[';
-    } else if ('\\.^$+(){}|'.includes(ch)) {
-      re += '\\' + ch;
-    } else {
-      re += ch;
-    }
-    i += 1;
-  }
-  re += '$';
-  return new RegExp(re).test(str);
+  // Wildcard matching where `*` and `?` do NOT cross `/` (use `**` to cross `/`)
+  return globToRegExp(pattern).test(str);
 }
 
 function parseRepoRuleLine(line) {
@@ -198,12 +191,15 @@ class RepoRuleMatcher {
   }
 
   isAllowed(owner, repo) {
+    if (!isValidRepoSegment(owner) || !isValidRepoSegment(repo)) {
+      return false;
+    }
     this._load();
     const target = `${owner}/${repo}`.toLowerCase();
     let allowed = false;
     for (const rule of this._rules) {
       const pat = rule.pattern.toLowerCase();
-      if (fnmatchCase(target, pat) || globToRegExp(pat).test(target)) {
+      if (fnmatchCase(target, pat)) {
         allowed = !rule.negated;
       }
     }
@@ -299,7 +295,7 @@ class Settings {
     this.host = overrides.host ?? _parsedAddr?.host ?? process.env.GATEWAY_HOST ?? process.env.HOST ?? '127.0.0.1';
     this.port = overrides.port ?? _parsedAddr?.port ?? parseIntEnv('GATEWAY_PORT', parseIntEnv('PORT', 8000));
     this.publicBaseUrl = (overrides.publicBaseUrl ?? process.env.PUBLIC_BASE_URL ?? '').replace(/\/+$/, '');
-    this.trustProxyHeaders = overrides.trustProxyHeaders ?? parseBoolEnv('TRUST_PROXY_HEADERS', true);
+    this.trustProxyHeaders = overrides.trustProxyHeaders ?? parseBoolEnv('TRUST_PROXY_HEADERS', false);
 
     this.explicitGithubToken = overrides.githubToken !== undefined ? overrides.githubToken : null;
     this.githubToken = overrides.githubToken ?? process.env.GITHUB_TOKEN ?? process.env.GH_TOKEN ?? '';
@@ -389,9 +385,7 @@ class Settings {
     // constructor argument and a GITHUB_TOKEN / GH_TOKEN set in the process
     // environment: an operator who exports a token expects it to be used, not
     // silently overridden by whatever the host `gh` CLI happens to be logged
-    // into. (Previously only the constructor argument was honoured here, so
-    // `GITHUB_TOKEN=... node index.js` still reported source `gh_hosts_yml`
-    // and used the host credential — surprising and hard to debug.)
+    // into.
     if (this.explicitGithubToken) {
       this._tokenSource = 'env/arg';
       return this.explicitGithubToken;
@@ -440,8 +434,7 @@ class Settings {
 
   tokenHint() {
     if (this.resolveGithubToken()) return null;
-    const hostsPath = path.join(this.ghConfigDir, 'hosts.yml');
-    return `No GitHub token found. Mount host gh config dir (${hostsPath} via GH_CONFIG_DIR / GH_HOST_CONFIG_DIR; on Windows native gh uses %APPDATA%\\GitHub CLI), set GH_CLI_PATH, or configure GH_TOKEN / GITHUB_TOKEN.`;
+    return 'No GitHub token found. Mount host gh config dir (hosts.yml via GH_CONFIG_DIR / GH_HOST_CONFIG_DIR; on Windows native gh uses %APPDATA%\\GitHub CLI), set GH_CLI_PATH, or configure GH_TOKEN / GITHUB_TOKEN.';
   }
 
   isPatchPathBlocked(relPath) {
@@ -451,9 +444,10 @@ class Settings {
     if (normalized === '.' || normalized === '..' || normalized.startsWith('../')) {
       return true;
     }
+    const lowerPath = normalized.toLowerCase();
     for (const pat of this.blockedPatchPaths) {
-      const patNorm = pat.trim().replace(/^\/+/, '');
-      if (fnmatchCase(normalized, patNorm)) return true;
+      const patNorm = pat.trim().replace(/^\/+/, '').toLowerCase();
+      if (fnmatchCase(lowerPath, patNorm)) return true;
     }
     return false;
   }
@@ -466,16 +460,17 @@ class Settings {
     if (Object.prototype.hasOwnProperty.call(this.repoAliases, cleanedNoGit)) {
       const target = this.repoAliases[cleanedNoGit].replace(/^\/+|\/+$/g, '');
       const parts = target.split('/');
-      if (parts.length === 2 && parts[0] && parts[1]) {
+      if (parts.length === 2 && isValidRepoSegment(parts[0]) && isValidRepoSegment(parts[1])) {
         return { repoPath: cleanedNoGit, owner: parts[0], repo: parts[1] };
       }
+      return null;
     }
 
     const parts = cleaned.split('/');
     if (parts.length === 2 && parts[0] && parts[1]) {
       const owner = parts[0];
       const repo = parts[1].endsWith('.git') ? parts[1].slice(0, -4) : parts[1];
-      if (owner && repo) {
+      if (isValidRepoSegment(owner) && isValidRepoSegment(repo)) {
         return { repoPath: `${owner}/${repo}`, owner, repo };
       }
     }
@@ -505,7 +500,7 @@ class Settings {
     const owner = parts[0];
     let repo = parts[1];
     if (repo.endsWith('.git')) repo = repo.slice(0, -4);
-    if (!owner || !repo) return null;
+    if (!isValidRepoSegment(owner) || !isValidRepoSegment(repo)) return null;
     const suffix = parts.slice(2).join('/');
     return { repoPath: `${owner}/${repo}`, owner, repo, suffix };
   }
@@ -515,6 +510,10 @@ module.exports = {
   Settings,
   RepoRuleMatcher,
   DEFAULT_BLOCKED_PATHS,
+  REPO_SEGMENT_RE,
+  isValidRepoSegment,
+  fnmatchCase,
+  globToRegExp,
   parseBoolEnv,
   parseRepoAliases,
   defaultGhConfigDir,
