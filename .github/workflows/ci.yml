@@ -19,14 +19,15 @@ jobs:
   syntax:
     name: Syntax / node ${{ matrix.node }}
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
         node: ["20", "22"]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: ${{ matrix.node }}
 
@@ -64,14 +65,15 @@ jobs:
   test:
     name: Test / node ${{ matrix.node }}
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
         node: ["20", "22"]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: ${{ matrix.node }}
 
@@ -107,13 +109,75 @@ jobs:
           "
           kill %1 2>/dev/null || true
 
+      # /<GIT_OWNER> 是单实例模式的对外入口：浏览器要拿到管理页，程序化客户端要拿到
+      # service 描述。它曾经只处理 health/repos/admin 子路径，裸路径掉进仓库分发器返回
+      # 404（下游 atlas 的 smoke 才发现）。这条守卫把它钉在网关自己的 CI 里。
+      - name: Owner namespace entrypoint responds (${{ github.event.repository.name }})
+        run: |
+          set -euo pipefail
+          GIT_OWNER=Hana-ame ADMIN_TOKEN=dummy-admin-token GITHUB_TOKEN=dummy-token \
+            GATEWAY_PORT=8124 node index.js > /tmp/gw-owner.log 2>&1 &
+          for i in $(seq 1 30); do
+            curl -fsS http://127.0.0.1:8124/health > /dev/null 2>&1 && break
+            if [ "$i" -eq 30 ]; then
+              echo "::error::gateway did not become healthy (owner-namespace probe)"
+              cat /tmp/gw-owner.log
+              exit 1
+            fi
+            sleep 1
+          done
+
+          # 1) 程序化客户端：命名空间根就是服务描述（曾经这里 404，掉进了仓库分发器）
+          curl -fsS http://127.0.0.1:8124/Hana-ame | node -e "
+          let s = '';
+          process.stdin.on('data', d => s += d).on('end', () => {
+            const body = JSON.parse(s);
+            if (body.service !== 'git-gateway') throw new Error('service: ' + body.service);
+            if (body.git_owner !== 'Hana-ame') throw new Error('git_owner: ' + body.git_owner);
+            if (!JSON.stringify(body).includes('/Hana-ame/repos')) throw new Error('usage must point at /<owner>/repos');
+            console.log('✓ /<owner> serves the service descriptor');
+          });
+          "
+
+          # 2) 浏览器：同一个路径给出管理页外壳，且绝不内联密钥
+          html=$(curl -fsS -H 'Accept: text/html' http://127.0.0.1:8124/Hana-ame)
+          case "$html" in
+            *git-gateway*) ;;
+            *) echo "::error::admin shell does not identify itself"; exit 1 ;;
+          esac
+          case "$html" in
+            *dummy-admin-token*) echo "::error::admin shell leaked ADMIN_TOKEN into HTML"; exit 1 ;;
+            *) ;;
+          esac
+          echo "✓ /<owner> serves the admin shell without secrets"
+
+          # 3) 命名空间子路由仍然可用（health/repos 不被当成仓库名）
+          for sub in health repos; do
+            curl -fsS "http://127.0.0.1:8124/Hana-ame/${sub}" | node -e "
+            let s = '';
+            process.stdin.on('data', d => s += d).on('end', () => {
+              const body = JSON.parse(s);
+              if (body.ok !== true) throw new Error('$sub ok !== true');
+              console.log('✓ /<owner>/$sub');
+            });
+            "
+          done
+
+          # 4) 其他 owner 一律 403，不能降级成"不存在的仓库"
+          code=$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:8124/other-owner/some-repo)
+          echo "GET /other-owner/some-repo -> $code"
+          [ "$code" = "403" ] || { echo "::error::foreign owner must be 403, got $code"; exit 1; }
+
+          kill %1 2>/dev/null || true
+
   # ---------------------------------------------------------------- 容器产物
   docker:
     name: Docker build + smoke test
     runs-on: ubuntu-latest
     needs: [syntax, test]
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: docker/setup-buildx-action@v3
 
@@ -123,7 +187,7 @@ jobs:
           docker compose -f docker-compose.yml config >/dev/null && echo "✓ compose config valid"
 
       - name: Build image
-        uses: docker/build-push-action@v5
+        uses: docker/build-push-action@v6
         with:
           context: .
           push: false
@@ -247,10 +311,11 @@ jobs:
   deploy-config:
     name: Deploy assets sanity
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: "20"
 
@@ -309,9 +374,10 @@ jobs:
     name: Mutation / security defences
     runs-on: ubuntu-latest
     needs: [syntax, test]
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 22.x
       - name: Show mutants
