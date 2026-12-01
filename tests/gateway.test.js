@@ -1631,3 +1631,35 @@ test('Patch submission with omitted base_branch: defaults to defaultBaseBranch, 
     await fsp.rm(tmp, { recursive: true, force: true });
   }
 });
+
+test('P1-3: Admin endpoint enforces progressive IP lockout (401 -> 429 on 4th failure)', async () => {
+  const settings = new Settings({
+    adminToken: 'real-admin-secret-123456',
+    githubToken: 'ghp_test',
+    allowedRepos: ['Hana-ame/demo'],
+  });
+  const srv = createGatewayServer(settings);
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  const port = srv.address().port;
+  try {
+    const req = (tok) =>
+      new Promise((resolve, reject) => {
+        const r = http.request(
+          { host: '127.0.0.1', port, path: '/admin/prompt', headers: { Authorization: 'Bearer ' + tok } },
+          (resp) => {
+            resp.resume();
+            resp.on('end', () => resolve(resp.statusCode));
+          }
+        );
+        r.on('error', reject);
+        r.end();
+      });
+    assert.equal(await req('wrong1'), 401);
+    assert.equal(await req('wrong2'), 401);
+    assert.equal(await req('wrong3'), 401);
+    assert.equal(await req('wrong4'), 429);
+    assert.equal(await req('real-admin-secret-123456'), 429);
+  } finally {
+    srv.close();
+  }
+});

@@ -98,9 +98,64 @@ function parseIntParam(urlObj, name, { defaultVal, min, max }) {
   return { ok: true, value: Math.max(min, Math.min(max, n)) };
 }
 
-function verifyAdmin(req, settings) {
+function createAdminAuthGuard() {
+  const records = new Map();
+  const MAX_ENTRIES = 10000;
+  function prune(now) {
+    if (records.size < MAX_ENTRIES) return;
+    for (const [k, rec] of records.entries()) {
+      if (rec.lockedUntil <= now && now - rec.lastFailAt > 15 * 60 * 1000) records.delete(k);
+    }
+    while (records.size >= MAX_ENTRIES) {
+      const oldest = records.keys().next().value;
+      if (oldest === undefined) break;
+      records.delete(oldest);
+    }
+  }
+  return {
+    checkLocked(ip, now = Date.now()) {
+      const rec = records.get(ip);
+      if (rec && rec.lockedUntil > now) {
+        return { locked: true, retryAfterSec: Math.max(1, Math.ceil((rec.lockedUntil - now) / 1000)) };
+      }
+      return { locked: false, retryAfterSec: 0 };
+    },
+    recordFailure(ip, now = Date.now()) {
+      prune(now);
+      const prev = records.get(ip);
+      const failures = prev && now - prev.lastFailAt <= 15 * 60 * 1000 ? prev.failures + 1 : 1;
+      let lockSec = 0;
+      if (failures >= 6) lockSec = 900;
+      else if (failures === 5) lockSec = 300;
+      else if (failures === 4) lockSec = 60;
+      const lockedUntil = lockSec > 0 ? now + lockSec * 1000 : 0;
+      records.set(ip, { failures, lastFailAt: now, lockedUntil });
+      return { locked: lockSec > 0, retryAfterSec: lockSec };
+    },
+    recordSuccess(ip) {
+      records.delete(ip);
+    },
+  };
+}
+
+function getClientIp(req, trustProxy) {
+  if (trustProxy) {
+    const xff = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+    if (xff) return xff;
+  }
+  return String(req.socket?.remoteAddress || 'unknown');
+}
+
+function verifyAdmin(req, settings, adminGuard = null) {
   if (!settings.adminToken) {
     return { ok: false, status: 503, error: 'ADMIN_TOKEN is not configured on the server' };
+  }
+  const ip = getClientIp(req, settings.trustProxyHeaders);
+  if (adminGuard) {
+    const lock = adminGuard.checkLocked(ip);
+    if (lock.locked) {
+      return { ok: false, status: 429, error: `too many failed admin attempts; retry after ${lock.retryAfterSec}s` };
+    }
   }
   const auth = String(req.headers.authorization || '');
   let token = '';
@@ -110,8 +165,15 @@ function verifyAdmin(req, settings) {
     token = String(req.headers['x-admin-token']).trim();
   }
   if (!safeTokenEqual(token, settings.adminToken)) {
+    if (adminGuard) {
+      const fail = adminGuard.recordFailure(ip);
+      if (fail.locked) {
+        return { ok: false, status: 429, error: `too many failed admin attempts; retry after ${fail.retryAfterSec}s` };
+      }
+    }
     return { ok: false, status: 401, error: 'invalid admin token' };
   }
+  if (adminGuard) adminGuard.recordSuccess(ip);
   return { ok: true };
 }
 
@@ -156,6 +218,7 @@ function formatLogsAsText(data) {
 }
 
 function createGatewayHandler(settings) {
+  const adminGuard = createAdminAuthGuard();
   const store = new ContentStore(settings.contentDir);
   const gh = new GitHubClient(settings);
   const gitEngine = new GitPatchEngine(settings);
@@ -391,13 +454,13 @@ function createGatewayHandler(settings) {
           ) {
             return sendText(res, 200, renderAdminHtml(), 'text/html; charset=utf-8', ADMIN_SECURITY_HEADERS);
           }
-          const auth = verifyAdmin(req, settings);
+          const auth = verifyAdmin(req, settings, adminGuard);
           if (!auth.ok) return sendJson(res, auth.status, { ok: false, detail: auth.error });
           return sendJson(res, 404, { ok: false, detail: 'admin path must end with /prompt or /todo' });
         }
 
         if (adminSubpath === 'prompt') {
-          const auth = verifyAdmin(req, settings);
+          const auth = verifyAdmin(req, settings, adminGuard);
           if (!auth.ok) return sendJson(res, auth.status, { ok: false, detail: auth.error });
           if (method === 'GET') return sendJson(res, 200, { ok: true, ...store.getGlobalPrompt() });
           if (method === 'PUT') {
@@ -409,7 +472,7 @@ function createGatewayHandler(settings) {
           return sendJson(res, 405, { ok: false, detail: 'method not allowed' });
         }
 
-        const auth = verifyAdmin(req, settings);
+        const auth = verifyAdmin(req, settings, adminGuard);
         if (!auth.ok) return sendJson(res, auth.status, { ok: false, detail: auth.error });
         let rawRepo;
         let kind;
