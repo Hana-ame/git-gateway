@@ -21,7 +21,7 @@ COPY --chown=node:node package.json index.js repos.txt ./
 COPY --chown=node:node src ./src
 
 RUN mkdir -p /var/lib/git-gateway/content /home/node/.config/gh \
-    && chown -R node:node /app /var/lib/git-gateway /home/node
+    && chown -R node:node /var/lib/git-gateway /home/node
 
 USER node
 EXPOSE 8000

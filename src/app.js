@@ -138,19 +138,78 @@ function createAdminAuthGuard() {
   };
 }
 
-function getClientIp(req, trustProxy) {
-  if (trustProxy) {
-    const xff = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
-    if (xff) return xff;
+function normalizeIp(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return 'unknown';
+  return s.startsWith('::ffff:') ? s.slice(7) : s;
+}
+
+function ipv4ToUint32(ip) {
+  const parts = ip.split('.');
+  if (parts.length !== 4) return null;
+  let out = 0;
+  for (const part of parts) {
+    if (!/^(0|[1-9]\d{0,2})$/.test(part)) return null;
+    const n = Number(part);
+    if (n < 0 || n > 255) return null;
+    out = (out << 8) | n;
   }
-  return String(req.socket?.remoteAddress || 'unknown');
+  return out >>> 0;
+}
+
+function ipMatchesTrusted(ip, rules) {
+  if (!ip || ip === 'unknown') return false;
+  if (ip === '127.0.0.1' || ip === '::1' || ip.startsWith('127.')) return true;
+  for (const rawRule of rules || []) {
+    const rule = String(rawRule || '').trim();
+    if (!rule) continue;
+    const slash = rule.indexOf('/');
+    if (slash === -1) {
+      if (normalizeIp(rule) === ip) return true;
+      continue;
+    }
+    const prefix = Number(rule.slice(slash + 1));
+    if (!Number.isInteger(prefix) || prefix < 0 || prefix > 32) continue;
+    const ipNum = ipv4ToUint32(ip);
+    const netNum = ipv4ToUint32(normalizeIp(rule.slice(0, slash)));
+    if (ipNum === null || netNum === null) continue;
+    if (prefix === 0) return true;
+    const mask = (0xffffffff << (32 - prefix)) >>> 0;
+    if ((ipNum & mask) === (netNum & mask)) return true;
+  }
+  return false;
+}
+
+function getClientIp(req, settingsOrTrust) {
+  const socketIp = normalizeIp(req.socket?.remoteAddress || 'unknown');
+  const trustProxy = typeof settingsOrTrust === 'boolean' ? settingsOrTrust : Boolean(settingsOrTrust?.trustProxyHeaders);
+  const hops = typeof settingsOrTrust === 'object' && Number.isInteger(settingsOrTrust?.trustProxyHops)
+    ? Math.max(0, settingsOrTrust.trustProxyHops)
+    : (trustProxy ? 1 : 0);
+  const trustedProxies = typeof settingsOrTrust === 'object' && Array.isArray(settingsOrTrust?.trustedProxies)
+    ? settingsOrTrust.trustedProxies
+    : ['127.0.0.1', '::1', '172.16.0.0/12', '10.0.0.0/8', '192.168.0.0/16'];
+
+  if (trustProxy && hops > 0 && ipMatchesTrusted(socketIp, trustedProxies)) {
+    const realIp = String(req.headers['x-real-ip'] || '').trim();
+    if (realIp) return normalizeIp(realIp);
+    const parts = String(req.headers['x-forwarded-for'] || '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (parts.length > 0) {
+      const idx = Math.max(0, parts.length - hops);
+      return normalizeIp(parts[idx]);
+    }
+  }
+  return socketIp;
 }
 
 function verifyAdmin(req, settings, adminGuard = null) {
   if (!settings.adminToken) {
     return { ok: false, status: 503, error: 'ADMIN_TOKEN is not configured on the server' };
   }
-  const ip = getClientIp(req, settings.trustProxyHeaders);
+  const ip = getClientIp(req, settings);
   if (adminGuard) {
     const lock = adminGuard.checkLocked(ip);
     if (lock.locked) {

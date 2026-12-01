@@ -296,6 +296,12 @@ class Settings {
     this.port = overrides.port ?? _parsedAddr?.port ?? parseIntEnv('GATEWAY_PORT', parseIntEnv('PORT', 8000));
     this.publicBaseUrl = (overrides.publicBaseUrl ?? process.env.PUBLIC_BASE_URL ?? '').replace(/\/+$/, '');
     this.trustProxyHeaders = overrides.trustProxyHeaders ?? parseBoolEnv('TRUST_PROXY_HEADERS', false);
+    const defaultHops = this.trustProxyHeaders ? 1 : 0;
+    this.trustProxyHops = overrides.trustProxyHops ?? parseIntEnv('TRUST_PROXY_HOPS', defaultHops);
+    const rawTrustedProxies = overrides.trustedProxies ?? process.env.TRUSTED_PROXIES ?? '127.0.0.1,::1,172.16.0.0/12,10.0.0.0/8,192.168.0.0/16';
+    this.trustedProxies = Array.isArray(rawTrustedProxies)
+      ? rawTrustedProxies
+      : String(rawTrustedProxies).split(',').map((s) => s.trim()).filter(Boolean);
 
     this.explicitGithubToken = overrides.githubToken !== undefined ? overrides.githubToken : null;
     this.githubToken = overrides.githubToken ?? process.env.GITHUB_TOKEN ?? process.env.GH_TOKEN ?? '';

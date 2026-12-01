@@ -1663,3 +1663,38 @@ test('P1-3: Admin endpoint enforces progressive IP lockout (401 -> 429 on 4th fa
     srv.close();
   }
 });
+
+
+test('P1-3b: spoofed leftmost X-Forwarded-For cannot bypass admin IP lockout behind appending proxy', async () => {
+  const settings = new Settings({
+    adminToken: 'real-secret-token-1234',
+    trustProxyHeaders: true,
+    trustProxyHops: 1,
+    trustedProxies: ['127.0.0.1', '::1'],
+  });
+  const { createGatewayHandler } = require('../src/app');
+  const handler = createGatewayHandler(settings);
+  const server = http.createServer(handler);
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  try {
+    for (let i = 1; i <= 3; i++) {
+      const r = await fetch(`http://127.0.0.1:${port}/admin/prompt`, {
+        headers: {
+          Authorization: 'Bearer wrong-token',
+          'X-Forwarded-For': `198.51.100.${i}, 203.0.113.77`,
+        },
+      });
+      assert.equal(r.status, 401);
+    }
+    const r4 = await fetch(`http://127.0.0.1:${port}/admin/prompt`, {
+      headers: {
+        Authorization: 'Bearer wrong-token',
+        'X-Forwarded-For': '198.51.100.99, 203.0.113.77',
+      },
+    });
+    assert.equal(r4.status, 429);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
