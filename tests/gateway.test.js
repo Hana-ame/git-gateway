@@ -2037,3 +2037,89 @@ test('P1/P2 fixes: X-Real-IP gated by GITGW_TRUST_X_REAL_IP, gitOwner namespace 
     await closeServer(mockGh);
   }
 });
+
+
+test('v13-lock-content-lock: ContentStore._mutate uses .content.lock and recovers stale lock files', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gitgw-lock-'));
+  try {
+    const { ContentStore } = require('../src/store');
+    const store = new ContentStore(dir);
+    const lockPath = path.join(dir, '.content.lock');
+    fs.writeFileSync(lockPath, JSON.stringify({ pid: 999999, createdAt: Date.now() - 60000 }));
+    const oldDate = new Date(Date.now() - 60000);
+    fs.utimesSync(lockPath, oldDate, oldDate);
+
+    const updated = store.setRepoPrompt('alice', 'demo', 'Stale lock recovery prompt');
+    assert.equal(updated.content, 'Stale lock recovery prompt');
+    assert.equal(store.getRepoPrompt('alice', 'demo').content, 'Stale lock recovery prompt');
+    assert.equal(fs.existsSync(lockPath), false, '.content.lock must be removed after mutation');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('v13-lock-concurrent-store: multi-instance ContentStore mutations serialize cleanly via .content.lock', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gitgw-concurrent-'));
+  try {
+    const { ContentStore } = require('../src/store');
+    const s1 = new ContentStore(dir);
+    const s2 = new ContentStore(dir);
+    s1.setGlobalPrompt('global-v1');
+    s2.setRepoPrompt('alice', 'repo-a', 'prompt-a');
+    s1.setRepoPrompt('alice', 'repo-b', 'prompt-b');
+    s2.setTodo('alice', 'repo-a', '- [ ] verify lock');
+
+    const reader = new ContentStore(dir);
+    assert.equal(reader.getGlobalPrompt().content, 'global-v1');
+    assert.equal(reader.getRepoPrompt('alice', 'repo-a').content, 'prompt-a');
+    assert.equal(reader.getRepoPrompt('alice', 'repo-b').content, 'prompt-b');
+    assert.equal(reader.getTodo('alice', 'repo-a').content, '- [ ] verify lock');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('v13-lock-ci-ttl-cache: getPrCiStatus caches responses for 15s and bypasses when bypassCache is set', async () => {
+  const { GitHubClient } = require('../src/githubClient');
+  let prCalls = 0;
+  let runCalls = 0;
+  const mockGh = http.createServer((req, res) => {
+    const u = new URL(req.url, 'http://127.0.0.1');
+    if (u.pathname === '/repos/alice/demo/pulls/42') {
+      prCalls += 1;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ number: 42, head: { sha: 'deadbeef' } }));
+      return;
+    }
+    if (u.pathname.endsWith('/actions/runs')) {
+      runCalls += 1;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        workflow_runs: [{ id: 100, name: 'CI', status: 'completed', conclusion: 'success', html_url: 'https://example.invalid/run/100' }],
+      }));
+      return;
+    }
+    if (u.pathname.endsWith('/check-runs')) {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ check_runs: [] }));
+      return;
+    }
+    res.writeHead(404);
+    res.end('{}');
+  });
+  const mockGhUrl = await listenServer(mockGh);
+  try {
+    const gh = new GitHubClient(new Settings({ githubApiBase: mockGhUrl, useGhCli: false }));
+    const first = await gh.getPrCiStatus('alice', 'demo', 42);
+    const second = await gh.getPrCiStatus('alice', 'demo', 42);
+    assert.equal(prCalls, 1, 'second call within 15s TTL must hit cache without upstream PR fetch');
+    assert.equal(runCalls, 1, 'second call within 15s TTL must hit cache without upstream runs fetch');
+    assert.deepEqual(second, first);
+
+    const refreshed = await gh.getPrCiStatus('alice', 'demo', 42, { bypassCache: true });
+    assert.equal(prCalls, 2, 'bypassCache: true must bypass the 15s CI cache');
+    assert.equal(refreshed.head_sha, 'deadbeef');
+  } finally {
+    await closeServer(mockGh);
+  }
+});

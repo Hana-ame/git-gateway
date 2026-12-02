@@ -189,19 +189,62 @@ class ContentStore {
     }
   }
 
-  _mutate(fn) {
-    if (this._persistent) {
+  _withFileLock(fn) {
+    if (!this._persistent || !this._dir) return fn();
+    const lockPath = path.join(this._dir, '.content.lock');
+    const STALE_MS = 15_000;
+    const MAX_ATTEMPTS = 40;
+    let lockFd = null;
+    for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt += 1) {
       try {
-        this._reload(true);
+        lockFd = fs.openSync(lockPath, 'wx');
+        fs.writeFileSync(lockFd, `${process.pid}:${Date.now()}
+`, 'utf-8');
+        break;
       } catch (err) {
-        this._lastError = `runtime reload failed, quarantining corrupt store: ${err.message}`;
-        this._quarantine();
+        if (err && err.code === 'EEXIST') {
+          try {
+            const st = fs.statSync(lockPath);
+            if (Date.now() - st.mtimeMs > STALE_MS) {
+              fs.unlinkSync(lockPath);
+              continue;
+            }
+          } catch {
+            continue;
+          }
+          // Brief synchronous backoff (5ms via Atomics.wait)
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5);
+          continue;
+        }
+        throw err;
       }
     }
-    const nextState = cloneState(this._state);
-    fn(nextState);
-    this._writeAtomic(nextState);
-    this._state = nextState;
+    if (lockFd === null) {
+      throw new Error('Failed to acquire .content.lock within timeout');
+    }
+    try {
+      return fn();
+    } finally {
+      try { fs.closeSync(lockFd); } catch { /* ignore */ }
+      try { fs.unlinkSync(lockPath); } catch { /* ignore */ }
+    }
+  }
+
+  _mutate(fn) {
+    return this._withFileLock(() => {
+      if (this._persistent) {
+        try {
+          this._reload(true);
+        } catch (err) {
+          this._lastError = `runtime reload failed, quarantining corrupt store: ${err.message}`;
+          this._quarantine();
+        }
+      }
+      const nextState = cloneState(this._state);
+      fn(nextState);
+      this._writeAtomic(nextState);
+      this._state = nextState;
+    });
   }
 
   _snapshot() {

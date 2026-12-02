@@ -8,6 +8,8 @@ const FAILURE_CONCLUSIONS = new Set(['failure', 'timed_out', 'cancelled', 'actio
 const SUCCESS_CONCLUSIONS = new Set(['success', 'neutral', 'skipped']);
 const MAX_PR_LOG_JOBS = 10;
 const MAX_PR_LOG_TOTAL_BYTES = 4 * 1024 * 1024;
+const CI_CACHE_TTL_MS = 15_000;
+const CI_CACHE_MAX_ENTRIES = 256;
 
 class GitHubAPIError extends Error {
   constructor(statusCode, message) {
@@ -369,7 +371,26 @@ class GitHubClient {
     return tailLines(stripAnsi(text), tail);
   }
 
-  async getPrCiStatus(owner, repo, prNumber, { repoBaseUrl }) {
+  async getPrCiStatus(owner, repo, prNumber, { repoBaseUrl, bypassCache = false } = {}) {
+    if (!this._ciCache) this._ciCache = new Map();
+    const cacheKey = `${owner}/${repo}#${prNumber}@${repoBaseUrl || ''}`;
+    const now = Date.now();
+    if (!bypassCache) {
+      const hit = this._ciCache.get(cacheKey);
+      if (hit && now - hit.ts < CI_CACHE_TTL_MS) {
+        return hit.value;
+      }
+    }
+    const result = await this._fetchPrCiStatusUncached(owner, repo, prNumber, { repoBaseUrl });
+    if (this._ciCache.size >= CI_CACHE_MAX_ENTRIES) {
+      const oldest = this._ciCache.keys().next().value;
+      if (oldest !== undefined) this._ciCache.delete(oldest);
+    }
+    this._ciCache.set(cacheKey, { ts: now, value: result });
+    return result;
+  }
+
+  async _fetchPrCiStatusUncached(owner, repo, prNumber, { repoBaseUrl }) {
     const pr = await this.getPr(owner, repo, prNumber);
     const head = pr.head || {};
     const base = pr.base || {};
