@@ -26,6 +26,53 @@ function closeServer(server) {
   return new Promise((resolve) => server.close(() => resolve()));
 }
 
+// 降级必须能解释原因：/health 的 content_store 一旦 degraded=true，就必须同时给出
+// degraded_reason，否则运维只看到 mode=memory，无法区分「没配目录」和「目录不可写」。
+// v3.3.0 的 health 白名单一度把 degraded_reason / last_error 漏掉，CI 的 Docker
+// smoke 步骤（断言 degraded mode must explain why）因此恒红。
+test('SECURITY/DIAG: /health content_store exposes degraded_reason whenever degraded', async () => {
+  const tmp = await fsp.mkdtemp(path.join(os.tmpdir(), 'ggw-degraded-test-'));
+  // 目录不可写：把一个普通文件当成 contentDir 的父级，mkdir 必然失败
+  const blocker = path.join(tmp, 'not-a-dir');
+  fs.writeFileSync(blocker, 'x');
+  const contentDir = path.join(blocker, 'content');
+  const rulesFile = path.join(tmp, 'repos.txt');
+  fs.writeFileSync(rulesFile, 'alice/*\n');
+
+  const settings = new Settings({
+    githubWebBase: 'https://github.com',
+    githubToken: 'ghp_test_token',
+    adminToken: 'admin-secret',
+    contentDir,
+    tempDir: path.join(tmp, 'temp'),
+    repoRulesFile: rulesFile,
+    useGhCli: false,
+  });
+
+  const server = createGatewayServer(settings);
+  const url = await listenServer(server);
+  try {
+    const health = await (await fetch(`${url}/health`)).json();
+    assert.equal(health.content_store.mode, 'memory', 'unwritable dir must degrade to memory');
+    assert.equal(health.content_store.degraded, true);
+    assert.equal(
+      typeof health.content_store.degraded_reason,
+      'string',
+      'degraded mode must explain why'
+    );
+    assert.ok(
+      health.content_store.degraded_reason.length > 0,
+      'degraded_reason must not be an empty string'
+    );
+    assert.ok(
+      health.content_store.degraded_reason.includes(contentDir),
+      'degraded_reason must name the offending directory'
+    );
+  } finally {
+    await closeServer(server);
+  }
+});
+
 test('Node git-gateway end-to-end: /repos, admin persistence, clone proxy guardrails, patch push, CI/logs, CI-poisoning & symlink block', async () => {
   const tmp = await fsp.mkdtemp(path.join(os.tmpdir(), 'ggw-node-test-'));
   const bareRepo = path.join(tmp, 'upstream', 'alice', 'demo.git');

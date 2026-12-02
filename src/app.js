@@ -510,6 +510,11 @@ function createGatewayHandler(settings) {
             mode: storeInfo.mode,
             configured: storeInfo.configured,
             degraded: Boolean(storeInfo.degraded_reason),
+            // 降级必须能解释原因：运维看到 mode=memory 却不知道是「没配目录」还是
+            // 「目录不可写」，只能靠翻容器日志。v3.3.0 的重构一度把这两个诊断字段
+            // 从白名单里漏掉，degraded 恒为 true 却无 reason 可查。
+            degraded_reason: storeInfo.degraded_reason,
+            last_error: storeInfo.last_error,
             global_prompt_customized: storeInfo.global_prompt_customized,
             repo_prompt_count: storeInfo.repo_prompt_count,
             repo_todo_count: storeInfo.repo_todo_count,
