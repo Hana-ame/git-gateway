@@ -166,7 +166,6 @@ test('Node git-gateway end-to-end: /repos, admin persistence, clone proxy guardr
     githubWebBase: `file://${path.join(tmp, 'upstream')}`,
     githubApiBase: mockGhUrl,
     githubToken: 'ghp_test_token',
-    gitOwner: 'alice',
     adminToken: 'admin-secret',
     contentDir,
     tempDir: path.join(tmp, 'temp'),
@@ -201,20 +200,20 @@ test('Node git-gateway end-to-end: /repos, admin persistence, clone proxy guardr
     assert.equal(secretPatch.status, 403);
 
     // Admin HTML UI serves on Accept: text/html without leaking token, while JSON API stays 401
-    const adminHtml = await fetch(`${gwUrl}/alice`, { headers: { Accept: 'text/html' } });
+    const adminHtml = await fetch(`${gwUrl}/admin/`, { headers: { Accept: 'text/html' } });
     assert.equal(adminHtml.status, 200);
     assert.match(adminHtml.headers.get('content-type') || '', /text\/html/);
     const adminHtmlBody = await adminHtml.text();
     assert.match(adminHtmlBody, /git-gateway/);
     assert.equal(adminHtmlBody.includes('admin-secret'), false);
-    const adminApiCheck = await fetch(`${gwUrl}/alice/prompt`, { headers: { Accept: 'application/json' } });
+    const adminApiCheck = await fetch(`${gwUrl}/admin/`, { headers: { Accept: 'application/json' } });
     assert.equal(adminApiCheck.status, 401);
 
     // B. Admin auth & persistence
-    const unauth = await fetch(`${gwUrl}/alice/demo/todo`, { method: 'PUT', body: '- task 1' });
+    const unauth = await fetch(`${gwUrl}/admin/alice/demo/todo`, { method: 'PUT', body: '- task 1' });
     assert.equal(unauth.status, 401);
 
-    const putTodo = await fetch(`${gwUrl}/alice/demo/todo`, {
+    const putTodo = await fetch(`${gwUrl}/admin/alice/demo/todo`, {
       method: 'PUT',
       headers: { Authorization: 'Bearer admin-secret' },
       body: '- task 1\n- task 2',
@@ -1073,7 +1072,6 @@ test('P1-3, P1-4, P1-5, P1-8 & P2: git hardening, admin headers, store recovery,
     fs.writeFileSync(path.join(staleDir, 'dummy'), 'x');
 
     const s = new Settings({
-      gitOwner: 'alice',
       tempDir: path.join(tmp, 'temp'),
       githubToken: 'custom_secret_tok_999',
       adminToken: 'adm',
@@ -1123,7 +1121,7 @@ test('P1-3, P1-4, P1-5, P1-8 & P2: git hardening, admin headers, store recovery,
     const gwServer = createGatewayServer(s);
     const gwUrl = await listenServer(gwServer);
     try {
-      const adminRes = await fetch(`${gwUrl}/alice`, { headers: { Accept: 'text/html' } });
+      const adminRes = await fetch(`${gwUrl}/admin/`, { headers: { Accept: 'text/html' } });
       assert.equal(adminRes.status, 200);
       assert.equal(adminRes.headers.get('x-frame-options'), 'DENY');
       assert.equal(adminRes.headers.get('x-content-type-options'), 'nosniff');
@@ -1483,7 +1481,7 @@ test('GITGW_OWNER single-instance namespace: owner isolation and /<GITGW_OWNER> 
       assert.equal(otherUi.status, 404);
 
       // 2) Admin UI HTML served at /<GIT_OWNER>, /<GIT_OWNER>/, /<GIT_OWNER>/admin, and /admin
-      for (const uiPath of ['/Hana-ame', '/Hana-ame/']) {
+      for (const uiPath of ['/Hana-ame', '/Hana-ame/', '/Hana-ame/admin', '/admin']) {
         const uiRes = await fetch(`${gwUrl}${uiPath}`, { headers: { Accept: 'text/html' } });
         assert.equal(uiRes.status, 200, `${uiPath} must serve Admin UI HTML`);
         assert.match(uiRes.headers.get('content-type') || '', /text\/html/);
@@ -1521,29 +1519,29 @@ test('GITGW_OWNER single-instance namespace: owner isolation and /<GITGW_OWNER> 
       assert.equal(reposJson.repos[0].id, 'Hana-ame/demo');
 
       // 5) /<GIT_OWNER>/admin/prompt (auth check + PUT/GET)
-      const unauthPrompt = await fetch(`${gwUrl}/Hana-ame/prompt`);
+      const unauthPrompt = await fetch(`${gwUrl}/Hana-ame/admin/prompt`);
       assert.equal(unauthPrompt.status, 401);
 
-      const putGlobal = await fetch(`${gwUrl}/Hana-ame/prompt`, {
+      const putGlobal = await fetch(`${gwUrl}/Hana-ame/admin/prompt`, {
         method: 'PUT',
         headers: { Authorization: 'Bearer owner-admin-secret' },
         body: 'Global prompt under Hana-ame namespace',
       });
       assert.equal(putGlobal.status, 200);
-      const getGlobal = await (await fetch(`${gwUrl}/Hana-ame/prompt`, {
+      const getGlobal = await (await fetch(`${gwUrl}/Hana-ame/admin/prompt`, {
         headers: { Authorization: 'Bearer owner-admin-secret' },
       })).json();
       assert.equal(getGlobal.ok, true);
       assert.equal(getGlobal.content, 'Global prompt under Hana-ame namespace');
 
       // 6) /<GIT_OWNER>/admin/<repo>/todo and /<GIT_OWNER>/admin/<repo>/prompt + compatibility path /<GIT_OWNER>/admin/<GIT_OWNER>/<repo>/prompt
-      const putTodo = await fetch(`${gwUrl}/Hana-ame/demo/todo`, {
+      const putTodo = await fetch(`${gwUrl}/Hana-ame/admin/demo/todo`, {
         method: 'PUT',
         headers: { Authorization: 'Bearer owner-admin-secret' },
         body: '- [ ] namespace todo item',
       });
       assert.equal(putTodo.status, 200);
-      const getTodoAdmin = await (await fetch(`${gwUrl}/Hana-ame/demo/todo`, {
+      const getTodoAdmin = await (await fetch(`${gwUrl}/Hana-ame/admin/demo/todo`, {
         headers: { Authorization: 'Bearer owner-admin-secret' },
       })).json();
       assert.equal(getTodoAdmin.ok, true);
@@ -1553,20 +1551,20 @@ test('GITGW_OWNER single-instance namespace: owner isolation and /<GITGW_OWNER> 
       const getTodoPublic = await (await fetch(`${gwUrl}/Hana-ame/demo/todo`)).text();
       assert.match(getTodoPublic, /namespace todo item/);
 
-      const putRepoPrompt = await fetch(`${gwUrl}/Hana-ame/demo/prompt`, {
+      const putRepoPrompt = await fetch(`${gwUrl}/Hana-ame/admin/demo/prompt`, {
         method: 'PUT',
         headers: { Authorization: 'Bearer owner-admin-secret' },
         body: 'Repo-specific prompt for demo',
       });
       assert.equal(putRepoPrompt.status, 200);
 
-      const getRepoPromptCompat = await (await fetch(`${gwUrl}/Hana-ame/demo/prompt`, {
+      const getRepoPromptCompat = await (await fetch(`${gwUrl}/Hana-ame/admin/Hana-ame/demo/prompt`, {
         headers: { Authorization: 'Bearer owner-admin-secret' },
       })).json();
       assert.equal(getRepoPromptCompat.ok, true);
       assert.equal(getRepoPromptCompat.content, 'Repo-specific prompt for demo');
 
-      const delRepoPrompt = await fetch(`${gwUrl}/Hana-ame/demo/prompt`, {
+      const delRepoPrompt = await fetch(`${gwUrl}/Hana-ame/admin/demo/prompt`, {
         method: 'DELETE',
         headers: { Authorization: 'Bearer owner-admin-secret' },
       });
@@ -1711,7 +1709,6 @@ test('Patch submission with omitted base_branch: defaults to defaultBaseBranch, 
 
 test('P1-3: Admin endpoint enforces progressive IP lockout (401 -> 429 on 4th failure)', async () => {
   const settings = new Settings({
-      gitOwner: 'alice',
     adminToken: 'real-admin-secret-123456',
     githubToken: 'ghp_test',
     allowedRepos: ['Hana-ame/demo'],
@@ -1723,7 +1720,7 @@ test('P1-3: Admin endpoint enforces progressive IP lockout (401 -> 429 on 4th fa
     const req = (tok) =>
       new Promise((resolve, reject) => {
         const r = http.request(
-          { host: '127.0.0.1', port, path: '/alice/prompt', headers: { Authorization: 'Bearer ' + tok } },
+          { host: '127.0.0.1', port, path: '/admin/prompt', headers: { Authorization: 'Bearer ' + tok } },
           (resp) => {
             resp.resume();
             resp.on('end', () => resolve(resp.statusCode));
@@ -1745,7 +1742,6 @@ test('P1-3: Admin endpoint enforces progressive IP lockout (401 -> 429 on 4th fa
 
 test('P1-3b: spoofed leftmost X-Forwarded-For cannot bypass admin IP lockout behind appending proxy', async () => {
   const settings = new Settings({
-      gitOwner: 'alice',
     adminToken: 'real-secret-token-1234',
     trustProxyHeaders: true,
     trustProxyHops: 1,
@@ -1758,7 +1754,7 @@ test('P1-3b: spoofed leftmost X-Forwarded-For cannot bypass admin IP lockout beh
   const { port } = server.address();
   try {
     for (let i = 1; i <= 3; i++) {
-      const r = await fetch(`http://127.0.0.1:${port}/alice/prompt`, {
+      const r = await fetch(`http://127.0.0.1:${port}/admin/prompt`, {
         headers: {
           Authorization: 'Bearer wrong-token',
           'X-Forwarded-For': `198.51.100.${i}, 203.0.113.77`,
@@ -1766,7 +1762,7 @@ test('P1-3b: spoofed leftmost X-Forwarded-For cannot bypass admin IP lockout beh
       });
       assert.equal(r.status, 401);
     }
-    const r4 = await fetch(`http://127.0.0.1:${port}/alice/prompt`, {
+    const r4 = await fetch(`http://127.0.0.1:${port}/admin/prompt`, {
       headers: {
         Authorization: 'Bearer wrong-token',
         'X-Forwarded-For': '198.51.100.99, 203.0.113.77',
