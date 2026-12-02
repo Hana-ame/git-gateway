@@ -125,6 +125,21 @@ function validateGitRedirectTarget(location, currentUrl, settings) {
     return { ok: false, status: 403, error: `redirect target repo not allowed: ${newOwner}/${newRepo}` };
   }
 
+  const tailPath = parts.slice(2).join('/');
+  const isReadOnlyGitTail =
+    tailPath === 'info/refs' ||
+    tailPath === 'git-upload-pack' ||
+    tailPath === 'HEAD';
+  if (!isReadOnlyGitTail) {
+    return { ok: false, status: 502, error: 'upstream redirect path is not a read-only git endpoint' };
+  }
+  if (tailPath === 'info/refs') {
+    const redirServices = target.searchParams.getAll('service');
+    if (redirServices.length !== 1 || redirServices[0] !== 'git-upload-pack') {
+      return { ok: false, status: 403, error: 'upstream redirect must use service=git-upload-pack' };
+    }
+  }
+
   return { ok: true, url: target.toString() };
 }
 

@@ -181,10 +181,9 @@ function parseInlinePatchKeys(raw) {
 }
 
 class PatchKeyStore {
-  constructor({ keysFile = null, inlineKeys = null, sharedKey = '', adminToken = '', authRequired = false } = {}) {
+  constructor({ keysFile = null, inlineKeys = null, sharedKey = '', authRequired = false } = {}) {
     this.keysFile = keysFile ? path.resolve(keysFile) : null;
     this.sharedKey = String(sharedKey || '').trim();
-    this.adminToken = String(adminToken || '').trim();
     this.authRequired = Boolean(authRequired);
     this._hasInlineKeysConfigured = Array.isArray(inlineKeys)
       ? inlineKeys.length > 0
@@ -313,13 +312,12 @@ class PatchKeyStore {
       }
     }
     const matchedShared = hasSharedKey && safeTokenEqual(token, this.sharedKey);
-    const matchedAdmin = Boolean(this.adminToken) && safeTokenEqual(token, this.adminToken);
 
     if (!matched) {
-      if (matchedShared || matchedAdmin) {
+      if (matchedShared) {
         return {
           ok: true,
-          mode: matchedAdmin ? 'admin' : 'shared',
+          mode: 'shared',
           nickname: null,
         };
       }

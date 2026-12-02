@@ -12,7 +12,7 @@ const { safeTokenEqual } = require('./patchAuth');
 const { renderAgentLanding, renderTodoPage } = require('./promptRenderer');
 const { renderAdminHtml } = require('./adminUi');
 
-const VERSION = '3.1.0-node';
+const VERSION = '3.2.0-node';
 const PR_CI_RE = /^prs\/(\d+)\/ci$/;
 const PR_LOGS_RE = /^prs\/(\d+)\/logs$/;
 const JOB_LOGS_RE = /^actions\/jobs\/(\d+)\/logs$/;
@@ -66,20 +66,34 @@ function wantsJson(req, urlObj) {
   return accept.includes('application/json') && !accept.includes('text/markdown') && !accept.includes('text/plain');
 }
 
+function pickRightmostHop(headerVal, hops) {
+  const parts = String(headerVal || '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (parts.length === 0) return '';
+  const idx = Math.max(0, parts.length - Math.max(1, hops));
+  return parts[idx];
+}
+
 function inferBaseUrl(req, settings) {
   if (settings.publicBaseUrl) return settings.publicBaseUrl;
   let proto = 'http';
   const fallbackHost = `${settings.host}:${settings.port}`;
   let host = isValidHostHeader(req.headers.host) ? String(req.headers.host).trim() : fallbackHost;
-  if (settings.trustProxyHeaders) {
+  const socketIp = normalizeIp(req.socket?.remoteAddress || 'unknown');
+  const hops = Number.isInteger(settings.trustProxyHops)
+    ? Math.max(0, settings.trustProxyHops)
+    : (settings.trustProxyHeaders ? 1 : 0);
+  if (settings.trustProxyHeaders && hops > 0 && ipMatchesTrusted(socketIp, settings.trustedProxies)) {
     if (req.headers['x-forwarded-proto']) {
-      const candidateProto = String(req.headers['x-forwarded-proto']).split(',')[0].trim().toLowerCase();
+      const candidateProto = pickRightmostHop(req.headers['x-forwarded-proto'], hops).toLowerCase();
       if (candidateProto === 'http' || candidateProto === 'https') {
         proto = candidateProto;
       }
     }
     if (req.headers['x-forwarded-host']) {
-      const candidateHost = String(req.headers['x-forwarded-host']).split(',')[0].trim();
+      const candidateHost = pickRightmostHop(req.headers['x-forwarded-host'], hops);
       if (isValidHostHeader(candidateHost)) {
         host = candidateHost;
       }
@@ -183,6 +197,7 @@ function ipMatchesTrusted(ip, rules) {
 function getClientIp(req, settingsOrTrust) {
   const socketIp = normalizeIp(req.socket?.remoteAddress || 'unknown');
   const trustProxy = typeof settingsOrTrust === 'boolean' ? settingsOrTrust : Boolean(settingsOrTrust?.trustProxyHeaders);
+  const trustXRealIp = typeof settingsOrTrust === 'object' ? Boolean(settingsOrTrust?.trustXRealIp) : false;
   const hops = typeof settingsOrTrust === 'object' && Number.isInteger(settingsOrTrust?.trustProxyHops)
     ? Math.max(0, settingsOrTrust.trustProxyHops)
     : (trustProxy ? 1 : 0);
@@ -191,8 +206,10 @@ function getClientIp(req, settingsOrTrust) {
     : ['127.0.0.1', '::1', '172.16.0.0/12', '10.0.0.0/8', '192.168.0.0/16'];
 
   if (trustProxy && hops > 0 && ipMatchesTrusted(socketIp, trustedProxies)) {
-    const realIp = String(req.headers['x-real-ip'] || '').trim();
-    if (realIp) return normalizeIp(realIp);
+    if (trustXRealIp) {
+      const realIp = String(req.headers['x-real-ip'] || '').trim();
+      if (realIp) return normalizeIp(realIp);
+    }
     const parts = String(req.headers['x-forwarded-for'] || '')
       .split(',')
       .map((s) => s.trim())
@@ -206,8 +223,11 @@ function getClientIp(req, settingsOrTrust) {
 }
 
 function verifyAdmin(req, settings, adminGuard = null) {
+  if (settings.noAuth) {
+    return { ok: true };
+  }
   if (!settings.adminToken) {
-    return { ok: false, status: 503, error: 'ADMIN_TOKEN is not configured on the server' };
+    return { ok: false, status: 503, error: 'GITGW_ADMIN_TOKEN is not configured on the server' };
   }
   const ip = getClientIp(req, settings);
   if (adminGuard) {
@@ -283,15 +303,49 @@ function createGatewayHandler(settings) {
   const gitEngine = new GitPatchEngine(settings);
 
   async function handlePatchSubmission(req, res, urlObj, owner, repo, repoBaseUrl) {
-    const patchAuth = settings.authenticatePatch(req, owner, repo);
-    if (!patchAuth.ok) {
-      return sendJson(res, patchAuth.status, {
-        ok: false,
-        status: 'failed',
-        repo: `${owner}/${repo}`,
-        error: patchAuth.error,
-        detail: patchAuth.detail,
-      });
+    let patchAuth;
+    if (settings.noAuth) {
+      patchAuth = { ok: true, mode: 'no_auth', nickname: null };
+    } else {
+      const ip = getClientIp(req, settings);
+      const patchAuthEnabled = settings.patchAuthInfo().enabled;
+      if (patchAuthEnabled) {
+        const lock = adminGuard.checkLocked(ip);
+        if (lock.locked) {
+          return sendJson(res, 429, {
+            ok: false,
+            status: 'failed',
+            repo: `${owner}/${repo}`,
+            error: 'too many failed auth attempts',
+            detail: `too many failed auth attempts; retry after ${lock.retryAfterSec}s`,
+          });
+        }
+      }
+      patchAuth = settings.authenticatePatch(req, owner, repo);
+      if (!patchAuth.ok) {
+        if (patchAuth.status === 401) {
+          const fail = adminGuard.recordFailure(ip);
+          if (fail.locked) {
+            return sendJson(res, 429, {
+              ok: false,
+              status: 'failed',
+              repo: `${owner}/${repo}`,
+              error: 'too many failed auth attempts',
+              detail: `too many failed auth attempts; retry after ${fail.retryAfterSec}s`,
+            });
+          }
+        }
+        return sendJson(res, patchAuth.status, {
+          ok: false,
+          status: 'failed',
+          repo: `${owner}/${repo}`,
+          error: patchAuth.error,
+          detail: patchAuth.detail,
+        });
+      }
+      if (patchAuthEnabled && patchAuth.mode !== 'open') {
+        adminGuard.recordSuccess(ip);
+      }
     }
 
     const rawBody = await readBoundedBody(req, settings.maxPatchBytes);
@@ -436,22 +490,32 @@ function createGatewayHandler(settings) {
       const method = (req.method || 'GET').toUpperCase();
       const base = inferBaseUrl(req, settings);
 
-      const sendHealth = () => sendJson(res, 200, {
-        ok: true,
-        version: VERSION,
-        runtime: 'node',
-        git_owner: settings.gitOwner || null,
-        github_token_configured: Boolean(settings.resolveGithubToken()),
-        github_token_source: settings.tokenSource(),
-        github_token_hint: settings.tokenHint(),
-        admin_token_configured: Boolean(settings.adminToken),
-        repo_rules_configured: Boolean(settings.repoRulesFile),
-        repo_rules_count: settings.activeRules().length,
-        repo_aliases: settings.repoAliases,
-        local_storage: 'persistent bare repo cache + ephemeral git worktrees',
-        patch_auth: settings.patchAuthInfo(),
-        content_store: store.info(),
-      });
+      const sendHealth = () => {
+        const storeInfo = store.info();
+        return sendJson(res, 200, {
+          ok: true,
+          version: VERSION,
+          runtime: 'node',
+          no_auth: Boolean(settings.noAuth),
+          git_owner: settings.gitOwner || null,
+          github_token_configured: Boolean(settings.resolveGithubToken()),
+          github_token_source: settings.tokenSource(),
+          admin_token_configured: Boolean(settings.adminToken),
+          repo_rules_configured: Boolean(settings.repoRulesFile),
+          repo_rules_count: settings.activeRules().length,
+          repo_aliases: settings.repoAliases,
+          local_storage: 'persistent bare repo cache + ephemeral git worktrees',
+          patch_auth: settings.patchAuthInfo(),
+          content_store: {
+            mode: storeInfo.mode,
+            configured: storeInfo.configured,
+            degraded: Boolean(storeInfo.degraded_reason),
+            global_prompt_customized: storeInfo.global_prompt_customized,
+            repo_prompt_count: storeInfo.repo_prompt_count,
+            repo_todo_count: storeInfo.repo_todo_count,
+          },
+        });
+      };
 
       const sendRepos = () => {
         const seen = new Map();
@@ -644,10 +708,9 @@ function createGatewayHandler(settings) {
       const segs = trimmedPath ? trimmedPath.split('/') : [];
       const firstSeg = segs[0] || '';
       const isOwnerNamespaceMatch =
+        Boolean(settings.gitOwner) &&
         isValidRepoSegment(firstSeg) &&
-        (settings.gitOwner
-          ? firstSeg.toLowerCase() === settings.gitOwner.toLowerCase()
-          : true);
+        firstSeg.toLowerCase() === settings.gitOwner.toLowerCase();
 
       if (isOwnerNamespaceMatch) {
         const isHtmlRequest =

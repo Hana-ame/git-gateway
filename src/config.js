@@ -54,15 +54,21 @@ function parseBoolEnv(name, defaultVal = false) {
   return ['1', 'true', 'yes', 'on'].includes(String(raw).trim().toLowerCase());
 }
 
+function parseStrictBoolEnv(name, defaultVal = false) {
+  const raw = process.env[name];
+  if (raw === undefined) return defaultVal;
+  return ['1', 'true'].includes(String(raw).trim().toLowerCase());
+}
+
 /**
  * Resolve the effective patch blocklist.
  *
  * Precedence: explicit `overrides.blockedPatchPaths` > env > defaults.
  * Env semantics:
- *   - `BLOCKED_PATCH_PATHS` lists extra glob patterns.
+ *   - `GITGW_BLOCKED_PATCH_PATHS` lists extra glob patterns.
  *   - By default those patterns are ADDED to DEFAULT_BLOCKED_PATHS, so a typo
  *     or an incomplete custom list can never silently weaken the guard.
- *   - With `BLOCKED_PATCH_PATHS_MODE=replace` the env list replaces the
+ *   - With `GITGW_BLOCKED_PATCH_PATHS_MODE=replace` the env list replaces the
  *     defaults entirely (for deployments that deliberately need that).
  *
  * @param {object} overrides Constructor overrides.
@@ -73,11 +79,11 @@ function resolveBlockedPatchPaths(overrides, env) {
   if (Array.isArray(overrides.blockedPatchPaths)) {
     return [...overrides.blockedPatchPaths];
   }
-  const raw = String(env.BLOCKED_PATCH_PATHS || '')
+  const raw = String(env.GITGW_BLOCKED_PATCH_PATHS || '')
     .split(',')
     .map((s) => s.trim())
     .filter(Boolean);
-  const mode = String(env.BLOCKED_PATCH_PATHS_MODE || 'extend').trim().toLowerCase();
+  const mode = String(env.GITGW_BLOCKED_PATCH_PATHS_MODE || 'extend').trim().toLowerCase();
   if (raw.length === 0) return [...DEFAULT_BLOCKED_PATHS];
   if (mode === 'replace') return raw;
   return [...new Set([...DEFAULT_BLOCKED_PATHS, ...raw])];
@@ -291,96 +297,109 @@ function parseBindAddr(raw) {
 
 class Settings {
   constructor(overrides = {}) {
-    const _parsedAddr = parseBindAddr(overrides.addr ?? process.env.GATEWAY_ADDR ?? process.env.GIT_GATEWAY_ADDR ?? process.env.BIND_ADDR);
-    this.host = overrides.host ?? _parsedAddr?.host ?? process.env.GATEWAY_HOST ?? process.env.HOST ?? '127.0.0.1';
-    this.port = overrides.port ?? _parsedAddr?.port ?? parseIntEnv('GATEWAY_PORT', parseIntEnv('PORT', 8000));
-    this.publicBaseUrl = (overrides.publicBaseUrl ?? process.env.PUBLIC_BASE_URL ?? '').replace(/\/+$/, '');
-    this.trustProxyHeaders = overrides.trustProxyHeaders ?? parseBoolEnv('TRUST_PROXY_HEADERS', false);
+    this.host = overrides.host ?? process.env.GITGW_HOST ?? '0.0.0.0';
+    this.port = overrides.port ?? parseIntEnv('GITGW_PORT', 8000);
+    this.noAuth = overrides.noAuth !== undefined ? Boolean(overrides.noAuth) : parseStrictBoolEnv('GITGW_NO_AUTH', false);
+    this.publicBaseUrl = (overrides.publicBaseUrl ?? process.env.GITGW_PUBLIC_URL ?? '').replace(/\/+$/, '');
+    this.trustProxyHeaders = overrides.trustProxyHeaders ?? parseBoolEnv('GITGW_TRUST_PROXY', false);
     const defaultHops = this.trustProxyHeaders ? 1 : 0;
-    this.trustProxyHops = overrides.trustProxyHops ?? parseIntEnv('TRUST_PROXY_HOPS', defaultHops);
-    const rawTrustedProxies = overrides.trustedProxies ?? process.env.TRUSTED_PROXIES ?? '127.0.0.1,::1,172.16.0.0/12,10.0.0.0/8,192.168.0.0/16';
+    this.trustProxyHops = overrides.trustProxyHops ?? parseIntEnv('GITGW_TRUST_PROXY_HOPS', defaultHops);
+    const rawTrustedProxies = overrides.trustedProxies ?? process.env.GITGW_TRUSTED_PROXIES ?? '127.0.0.1,::1,172.16.0.0/12,10.0.0.0/8,192.168.0.0/16';
     this.trustedProxies = Array.isArray(rawTrustedProxies)
       ? rawTrustedProxies
       : String(rawTrustedProxies).split(',').map((s) => s.trim()).filter(Boolean);
+    this.trustXRealIp = overrides.trustXRealIp ?? parseBoolEnv('GITGW_TRUST_X_REAL_IP', false);
 
     this.explicitGithubToken = overrides.githubToken !== undefined ? overrides.githubToken : null;
-    this.githubToken = overrides.githubToken ?? process.env.GITHUB_TOKEN ?? process.env.GH_TOKEN ?? '';
-    this.useGhCli = overrides.useGhCli ?? parseBoolEnv('USE_GH_CLI', true);
+    this.githubToken = overrides.githubToken ?? process.env.GITGW_GH_TOKEN ?? '';
+    this.useGhCli = overrides.useGhCli ?? parseBoolEnv('GITGW_USE_GH_CLI', true);
     this.allowGhCliFallback = overrides.allowGhCliFallback ?? true;
-    this.ghConfigDir = overrides.ghConfigDir ?? process.env.GH_CONFIG_DIR ?? defaultGhConfigDir();
-    this.ghCliPath = overrides.ghCliPath ?? process.env.GH_CLI_PATH ?? 'gh';
-    this.githubWebBase = (overrides.githubWebBase ?? process.env.GITHUB_WEB_BASE ?? 'https://github.com').replace(/\/+$/, '');
-    this.githubApiBase = (overrides.githubApiBase ?? process.env.GITHUB_API_BASE ?? 'https://api.github.com').replace(/\/+$/, '');
+    this.ghConfigDir = overrides.ghConfigDir ?? process.env.GITGW_GH_CONFIG_DIR ?? defaultGhConfigDir();
+    this.ghCliPath = overrides.ghCliPath ?? process.env.GITGW_GH_CLI_PATH ?? 'gh';
+    this.githubWebBase = (overrides.githubWebBase ?? process.env.GITGW_GITHUB_WEB_BASE ?? 'https://github.com').replace(/\/+$/, '');
+    this.githubApiBase = (overrides.githubApiBase ?? process.env.GITGW_GITHUB_API_BASE ?? 'https://api.github.com').replace(/\/+$/, '');
 
-    this.adminToken = overrides.adminToken ?? process.env.ADMIN_TOKEN ?? '';
+    this.adminToken = overrides.adminToken ?? process.env.GITGW_ADMIN_TOKEN ?? '';
     const rawGitOwner = overrides.gitOwner !== undefined
       ? overrides.gitOwner
-      : (process.env.GIT_OWNER ?? process.env.GIT_GATEWAY_OWNER ?? '');
+      : (process.env.GITGW_OWNER ?? '');
     this.gitOwner = String(rawGitOwner || '').trim();
-    this.defaultBaseBranch = overrides.defaultBaseBranch ?? process.env.DEFAULT_BASE_BRANCH ?? 'main';
+    this.defaultBaseBranch = overrides.defaultBaseBranch ?? process.env.GITGW_DEFAULT_BASE_BRANCH ?? 'main';
 
-    const rawContentDir = overrides.contentDir !== undefined ? overrides.contentDir : (process.env.CONTENT_DIR || '');
+    const rawContentDir = overrides.contentDir !== undefined ? overrides.contentDir : (process.env.GITGW_CONTENT_DIR || '');
     this.contentDir = rawContentDir ? path.resolve(rawContentDir) : null;
 
-    const rawTempDir = overrides.tempDir ?? process.env.TEMP_DIR ?? path.join(os.tmpdir(), 'git-gateway');
+    const rawTempDir = overrides.tempDir ?? process.env.GITGW_TEMP_DIR ?? path.join(os.tmpdir(), 'git-gateway');
     this.tempDir = path.resolve(rawTempDir);
 
     const rawCacheDir = (overrides.cacheDir !== undefined && overrides.cacheDir !== null && String(overrides.cacheDir).trim() !== '')
       ? overrides.cacheDir
-      : (process.env.CACHE_DIR && process.env.CACHE_DIR.trim() !== ''
-        ? process.env.CACHE_DIR
+      : (process.env.GITGW_CACHE_DIR && process.env.GITGW_CACHE_DIR.trim() !== ''
+        ? process.env.GITGW_CACHE_DIR
         : path.join(this.tempDir, 'bare-cache'));
     this.cacheDir = path.resolve(rawCacheDir);
-    const rawMaxCachedRepos = overrides.maxCachedRepos ?? parseIntEnv('MAX_CACHED_REPOS', 50);
+    const rawMaxCachedRepos = overrides.maxCachedRepos ?? parseIntEnv('GITGW_MAX_CACHED_REPOS', 50);
     this.maxCachedRepos = Number.isFinite(rawMaxCachedRepos) && rawMaxCachedRepos >= 1 ? Math.floor(rawMaxCachedRepos) : 50;
 
     this.repoRulesFile = overrides.repoRulesFile !== undefined
       ? (overrides.repoRulesFile ? path.resolve(overrides.repoRulesFile) : null)
-      : (process.env.REPO_RULES_FILE ? path.resolve(process.env.REPO_RULES_FILE) : null);
+      : (process.env.GITGW_REPO_RULES_FILE ? path.resolve(process.env.GITGW_REPO_RULES_FILE) : null);
 
     this.inlineRules = overrides.inlineRules !== undefined
       ? overrides.inlineRules
-      : (process.env.ALLOWED_REPOS
-        ? process.env.ALLOWED_REPOS.split(',').map((s) => s.trim()).filter(Boolean)
+      : (process.env.GITGW_ALLOWED_REPOS
+        ? process.env.GITGW_ALLOWED_REPOS.split(',').map((s) => s.trim()).filter(Boolean)
         : null);
 
-    this.repoAliases = overrides.repoAliases ?? parseRepoAliases(process.env.REPO_ALIASES || '');
+    this.repoAliases = overrides.repoAliases ?? parseRepoAliases(process.env.GITGW_REPO_ALIASES || '');
 
-    // SECURITY: BLOCKED_PATCH_PATHS was documented in .env.example but never
-    // read, so operators who "customised" the blocklist got a silent no-op and
-    // kept a false sense of protection. Wire it up, and make the semantics
-    // ADDITIVE: the built-in defaults can never be shrunk away by a typo or a
-    // stray env var, only extended. Use BLOCKED_PATCH_PATHS_MODE=replace to
-    // opt into full override (e.g. when a deployment genuinely never uses LFS).
+    // SECURITY: GITGW_BLOCKED_PATCH_PATHS is ADDITIVE by default so built-in
+    // defaults can never be shrunk away by a typo or stray env var, only
+    // extended. Use GITGW_BLOCKED_PATCH_PATHS_MODE=replace to opt into full override.
     this.blockedPatchPaths = resolveBlockedPatchPaths(overrides, process.env);
-    this.allowSymlinkPatches = overrides.allowSymlinkPatches ?? parseBoolEnv('ALLOW_SYMLINK_PATCHES', false);
-    this.maxPatchBytes = overrides.maxPatchBytes ?? parseIntEnv('MAX_PATCH_BYTES', 5 * 1024 * 1024);
-    this.maxGitProxyBodyBytes = overrides.maxGitProxyBodyBytes ?? parseIntEnv('MAX_GIT_PROXY_BODY_BYTES', 16 * 1024 * 1024);
-    this.maxLogBytes = overrides.maxLogBytes ?? parseIntEnv('MAX_LOG_BYTES', 2 * 1024 * 1024);
-    this.gitTimeoutSeconds = overrides.gitTimeoutSeconds ?? parseIntEnv('GIT_TIMEOUT_SECONDS', 120);
+    this.allowSymlinkPatches = overrides.allowSymlinkPatches ?? parseBoolEnv('GITGW_ALLOW_SYMLINK_PATCHES', false);
+    this.maxPatchBytes = overrides.maxPatchBytes ?? parseIntEnv('GITGW_MAX_PATCH_BYTES', 5 * 1024 * 1024);
+    this.maxGitProxyBodyBytes = overrides.maxGitProxyBodyBytes ?? parseIntEnv('GITGW_MAX_GIT_PROXY_BODY_BYTES', 16 * 1024 * 1024);
+    this.maxLogBytes = overrides.maxLogBytes ?? parseIntEnv('GITGW_MAX_LOG_BYTES', 2 * 1024 * 1024);
+    this.gitTimeoutSeconds = overrides.gitTimeoutSeconds ?? parseIntEnv('GITGW_GIT_TIMEOUT_SECONDS', 120);
 
     this._matcher = new RepoRuleMatcher({
       rulesFile: this.repoRulesFile,
       inlineRules: this.inlineRules,
     });
 
-    this.patchApiKey = overrides.patchApiKey !== undefined ? overrides.patchApiKey : (process.env.PATCH_API_KEY || '');
+    this.patchApiKey = overrides.patchApiKey !== undefined ? overrides.patchApiKey : (process.env.GITGW_PATCH_API_KEY || '');
     this.patchKeysFile = overrides.patchKeysFile !== undefined
       ? (overrides.patchKeysFile ? path.resolve(overrides.patchKeysFile) : null)
-      : (process.env.PATCH_KEYS_FILE ? path.resolve(process.env.PATCH_KEYS_FILE) : null);
-    this.patchKeys = overrides.patchKeys !== undefined ? overrides.patchKeys : (process.env.PATCH_KEYS || '');
-    this.patchAuthRequired = overrides.patchAuthRequired ?? parseBoolEnv('PATCH_AUTH_REQUIRED', false);
+      : (process.env.GITGW_PATCH_KEYS_FILE ? path.resolve(process.env.GITGW_PATCH_KEYS_FILE) : null);
+    this.patchKeys = overrides.patchKeys !== undefined ? overrides.patchKeys : (process.env.GITGW_PATCH_KEYS || '');
+    this.patchAuthRequired = overrides.patchAuthRequired ?? parseBoolEnv('GITGW_PATCH_AUTH_REQUIRED', false);
     this._patchKeyStore = new PatchKeyStore({
       keysFile: this.patchKeysFile,
       inlineKeys: this.patchKeys,
       sharedKey: this.patchApiKey,
-      adminToken: this.adminToken,
       authRequired: this.patchAuthRequired,
     });
 
     this._tokenResolved = false;
     this._cachedToken = '';
     this._tokenSource = 'none';
+  }
+
+  validateStartup() {
+    if (this.noAuth) {
+      return {
+        ok: true,
+        warning: 'WARN: [git-gateway] RUNNING IN EXPLICIT NO-AUTH MODE (CI/SELF-TEST ONLY)',
+      };
+    }
+    const tok = String(this.adminToken || '').trim();
+    if (!tok || tok.toLowerCase().startsWith('change-me-') || tok.length < 16) {
+      throw new Error(
+        'GITGW_ADMIN_TOKEN must be non-empty, must not start with "change-me-", and must be at least 16 characters long (or set GITGW_NO_AUTH=true for CI/self-test only)'
+      );
+    }
+    return { ok: true, warning: null };
   }
 
   activeRules() {
@@ -459,7 +478,7 @@ class Settings {
 
   tokenHint() {
     if (this.resolveGithubToken()) return null;
-    return 'No GitHub token found. Mount host gh config dir (hosts.yml via GH_CONFIG_DIR / GH_HOST_CONFIG_DIR; on Windows native gh uses %APPDATA%\\GitHub CLI), set GH_CLI_PATH, or configure GH_TOKEN / GITHUB_TOKEN.';
+    return 'No GitHub token found. Mount host gh config dir (hosts.yml via GITGW_GH_CONFIG_DIR; on Windows native gh uses %APPDATA%\\GitHub CLI), set GITGW_GH_CLI_PATH, or configure GITGW_GH_TOKEN.';
   }
 
   isPatchPathBlocked(relPath) {

@@ -42,7 +42,7 @@ function renderAdminHtml() {
       <span class="pill" id="authBadge">未连接</span>
     </div>
     <nav>
-      <a href="/manage/">前往 elyfn 开发者后台</a>
+      <a href="/fn/manage">前往 elyfn 开发者后台</a>
       <a href="/">返回 Atlas 用户画布</a>
     </nav>
   </header>
@@ -50,7 +50,7 @@ function renderAdminHtml() {
     <section class="card">
       <div class="row">
         <div style="flex:1;min-width:240px;">
-          <input id="tokenInput" type="password" placeholder="输入 GIT_GATEWAY_ADMIN_TOKEN（仅保存在当前会话 sessionStorage）" />
+          <input id="tokenInput" type="password" placeholder="输入 GITGW_ADMIN_TOKEN（仅保存在当前会话 sessionStorage）" />
         </div>
         <button id="connectBtn" type="button">连接并加载</button>
         <button id="logoutBtn" type="button" class="sec">清除 Token</button>

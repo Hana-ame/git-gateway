@@ -25,9 +25,22 @@ function parseCliArgs(argv) {
   return out;
 }
 
+function validateStartup(settings) {
+  return settings.validateStartup();
+}
+
 if (require.main === module) {
   const overrides = parseCliArgs(process.argv);
   const settings = new Settings(overrides);
+  try {
+    const check = validateStartup(settings);
+    if (check.warning) {
+      console.warn(check.warning);
+    }
+  } catch (err) {
+    console.error(`[git-gateway] FATAL: ${err.message}`);
+    process.exit(1);
+  }
   const server = createGatewayServer(settings);
 
   server.listen(settings.port, settings.host, () => {
@@ -53,4 +66,4 @@ if (require.main === module) {
   process.on('SIGINT', () => shutdown('SIGINT'));
 }
 
-module.exports = { parseCliArgs };
+module.exports = { parseCliArgs, validateStartup };

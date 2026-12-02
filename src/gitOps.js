@@ -345,7 +345,7 @@ class GitPatchEngine {
       const tok = this.settings.resolveGithubToken();
       if (tok) {
         const encoded = Buffer.from(`x-access-token:${tok}`, 'utf-8').toString('base64');
-        addConfig('http.extraHeader', `Authorization: Basic ${encoded}`);
+        addConfig(`http.${this.settings.githubWebBase}/.extraHeader`, `Authorization: Basic ${encoded}`);
       }
     }
     env.GIT_CONFIG_COUNT = String(count);

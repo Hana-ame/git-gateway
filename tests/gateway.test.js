@@ -297,45 +297,39 @@ test('SECURITY: patch blocklist covers indirect CI-execution surface', () => {
 });
 
 
-test('SECURITY: BLOCKED_PATCH_PATHS env is honoured and additive by default', () => {
+test('SECURITY: GITGW_BLOCKED_PATCH_PATHS env is honoured and additive by default', () => {
   const reposFile = path.join(__dirname, '..', 'repos.txt.example');
   const saved = {
-    pats: process.env.BLOCKED_PATCH_PATHS,
-    mode: process.env.BLOCKED_PATCH_PATHS_MODE,
+    pats: process.env.GITGW_BLOCKED_PATCH_PATHS,
+    mode: process.env.GITGW_BLOCKED_PATCH_PATHS_MODE,
   };
   const restore = () => {
-    if (saved.pats === undefined) delete process.env.BLOCKED_PATCH_PATHS;
-    else process.env.BLOCKED_PATCH_PATHS = saved.pats;
-    if (saved.mode === undefined) delete process.env.BLOCKED_PATCH_PATHS_MODE;
-    else process.env.BLOCKED_PATCH_PATHS_MODE = saved.mode;
+    if (saved.pats === undefined) delete process.env.GITGW_BLOCKED_PATCH_PATHS;
+    else process.env.GITGW_BLOCKED_PATCH_PATHS = saved.pats;
+    if (saved.mode === undefined) delete process.env.GITGW_BLOCKED_PATCH_PATHS_MODE;
+    else process.env.GITGW_BLOCKED_PATCH_PATHS_MODE = saved.mode;
   };
   const defaultsCount = DEFAULT_BLOCKED_PATHS.length;
 
   try {
-    // --- env is EXTEND mode by default: custom pattern is added, and the
-    // --- built-in guard can never be accidentally shrunk by a typo.
-    delete process.env.BLOCKED_PATCH_PATHS_MODE;
-    process.env.BLOCKED_PATCH_PATHS = 'custom/secret/**';
+    delete process.env.GITGW_BLOCKED_PATCH_PATHS_MODE;
+    process.env.GITGW_BLOCKED_PATCH_PATHS = 'custom/secret/**';
     {
       const s = new Settings({ reposFile });
       assert.equal(s.blockedPatchPaths.length, defaultsCount + 1);
       assert.equal(s.isPatchPathBlocked('custom/secret/x.txt'), true, 'custom env pattern must apply');
-      // Regression: .env.example documented this variable for a long time while
-      // the code never read it — operators got a silent no-op.
       assert.equal(s.isPatchPathBlocked('.gitmodules'), true, 'defaults must survive env extension');
     }
 
-    // --- A value that omits the defaults must NOT weaken the guard.
-    process.env.BLOCKED_PATCH_PATHS = 'only/this';
+    process.env.GITGW_BLOCKED_PATCH_PATHS = 'only/this';
     {
       const s = new Settings({ reposFile });
       assert.equal(s.isPatchPathBlocked('.github/workflows/ci.yml'), true, 'workflows stay blocked');
       assert.equal(s.isPatchPathBlocked('.gitmodules'), true, '.gitmodules stays blocked');
     }
 
-    // --- Explicit replace mode is opt-in only.
-    process.env.BLOCKED_PATCH_PATHS_MODE = 'replace';
-    process.env.BLOCKED_PATCH_PATHS = 'only/**';
+    process.env.GITGW_BLOCKED_PATCH_PATHS_MODE = 'replace';
+    process.env.GITGW_BLOCKED_PATCH_PATHS = 'only/**';
     {
       const s = new Settings({ reposFile });
       assert.equal(s.blockedPatchPaths.length, 1);
@@ -347,10 +341,16 @@ test('SECURITY: BLOCKED_PATCH_PATHS env is honoured and additive by default', ()
 });
 
 
-test('SECURITY: explicitly configured GITHUB_TOKEN wins over host gh CLI credentials', () => {
+test('SECURITY: explicitly configured GITGW_GH_TOKEN wins over host gh CLI credentials', () => {
   const reposFile = path.join(__dirname, '..', 'repos.txt.example');
-  const saved = { gh: process.env.GITHUB_TOKEN, ghAlt: process.env.GH_TOKEN };
+  const saved = {
+    gw: process.env.GITGW_GH_TOKEN,
+    gh: process.env.GITHUB_TOKEN,
+    ghAlt: process.env.GH_TOKEN,
+  };
   const restore = () => {
+    if (saved.gw === undefined) delete process.env.GITGW_GH_TOKEN;
+    else process.env.GITGW_GH_TOKEN = saved.gw;
     if (saved.gh === undefined) delete process.env.GITHUB_TOKEN;
     else process.env.GITHUB_TOKEN = saved.gh;
     if (saved.ghAlt === undefined) delete process.env.GH_TOKEN;
@@ -358,25 +358,23 @@ test('SECURITY: explicitly configured GITHUB_TOKEN wins over host gh CLI credent
   };
 
   try {
-    // CI sets GITHUB_TOKEN=dummy-token and expects source `env/arg`. Before the
-    // fix, resolveGithubToken() only honoured the CONSTRUCTOR argument and let
-    // the host `gh` credentials win, so /health reported `gh_hosts_yml` and the
-    // gateway silently used the host token instead of the provided one.
-    process.env.GITHUB_TOKEN = 'explicit-env-token';
+    process.env.GITGW_GH_TOKEN = 'explicit-env-token';
+    delete process.env.GITHUB_TOKEN;
     delete process.env.GH_TOKEN;
     {
       const s = new Settings({ reposFile });
-      assert.equal(s.tokenSource(), 'env/arg', 'GITHUB_TOKEN from env must be used');
+      assert.equal(s.tokenSource(), 'env/arg', 'GITGW_GH_TOKEN from env must be used');
       assert.equal(s.resolveGithubToken(), 'explicit-env-token');
     }
 
-    // GH_TOKEN is an accepted alias and must behave the same way.
-    delete process.env.GITHUB_TOKEN;
-    process.env.GH_TOKEN = 'alt-env-token';
+    // Legacy GITHUB_TOKEN / GH_TOKEN are deprecated and must NOT be picked up
+    delete process.env.GITGW_GH_TOKEN;
+    process.env.GITHUB_TOKEN = 'legacy-github-token';
+    process.env.GH_TOKEN = 'legacy-gh-token';
     {
-      const s = new Settings({ reposFile });
-      assert.equal(s.tokenSource(), 'env/arg', 'GH_TOKEN alias must be used');
-      assert.equal(s.resolveGithubToken(), 'alt-env-token');
+      const s = new Settings({ reposFile, useGhCli: false });
+      assert.equal(s.resolveGithubToken(), '');
+      assert.equal(s.tokenSource(), 'none');
     }
 
     // The constructor argument still has the highest precedence.
@@ -387,6 +385,7 @@ test('SECURITY: explicitly configured GITHUB_TOKEN wins over host gh CLI credent
     }
 
     // With no explicit token, borrowing host gh credentials is still allowed.
+    delete process.env.GITGW_GH_TOKEN;
     delete process.env.GITHUB_TOKEN;
     delete process.env.GH_TOKEN;
     {
@@ -404,10 +403,8 @@ test('SECURITY: explicitly configured GITHUB_TOKEN wins over host gh CLI credent
 
 test('Settings resolves GitHub token from host gh hosts.yml without gh binary, falls back to env, and emits hint when missing', async () => {
   const tmpGh = await fsp.mkdtemp(path.join(os.tmpdir(), 'ggw-gh-yml-'));
-  const prevGh = process.env.GH_TOKEN;
-  const prevGithub = process.env.GITHUB_TOKEN;
-  delete process.env.GH_TOKEN;
-  delete process.env.GITHUB_TOKEN;
+  const prevGwGh = process.env.GITGW_GH_TOKEN;
+  delete process.env.GITGW_GH_TOKEN;
 
   try {
     fs.writeFileSync(
@@ -421,7 +418,7 @@ test('Settings resolves GitHub token from host gh hosts.yml without gh binary, f
     assert.equal(s1.tokenHint(), null);
 
     // Missing hosts.yml + missing gh CLI -> falls back to env token
-    process.env.GH_TOKEN = 'ghp_env_fallback_token';
+    process.env.GITGW_GH_TOKEN = 'ghp_env_fallback_token';
     const emptyGh = path.join(tmpGh, 'empty');
     fs.mkdirSync(emptyGh);
     const s2 = new Settings({ ghConfigDir: emptyGh, ghCliPath: 'nonexistent-gh-bin-xyz', useGhCli: true });
@@ -429,11 +426,11 @@ test('Settings resolves GitHub token from host gh hosts.yml without gh binary, f
     assert.equal(s2.tokenSource(), 'env/arg');
 
     // Missing both -> clear hint
-    delete process.env.GH_TOKEN;
+    delete process.env.GITGW_GH_TOKEN;
     const s3 = new Settings({ ghConfigDir: emptyGh, ghCliPath: 'nonexistent-gh-bin-xyz', useGhCli: true });
     assert.equal(s3.resolveGithubToken(), '');
     assert.equal(s3.tokenSource(), 'none');
-    assert.match(s3.tokenHint() || '', /GH_HOST_CONFIG_DIR|GH_TOKEN/);
+    assert.match(s3.tokenHint() || '', /GITGW_GH_CONFIG_DIR|GITGW_GH_TOKEN/);
 
     // Windows APPDATA\GitHub CLI hosts.yml auto-detection
     const { defaultGhConfigDir } = require('../src/config');
@@ -445,8 +442,7 @@ test('Settings resolves GitHub token from host gh hosts.yml without gh binary, f
     });
     assert.equal(winDir, path.join('/win/AppData/Roaming', 'GitHub CLI'));
   } finally {
-    if (prevGh === undefined) delete process.env.GH_TOKEN; else process.env.GH_TOKEN = prevGh;
-    if (prevGithub === undefined) delete process.env.GITHUB_TOKEN; else process.env.GITHUB_TOKEN = prevGithub;
+    if (prevGwGh === undefined) delete process.env.GITGW_GH_TOKEN; else process.env.GITGW_GH_TOKEN = prevGwGh;
     await fsp.rm(tmpGh, { recursive: true, force: true });
   }
 });
@@ -646,7 +642,7 @@ test('Per-contributor Patch Key Auth: JSON/text hot-reload, inline PATCH_KEYS, n
 });
 
 
-test('Shared PATCH_API_KEY anonymous mode: requires key when set, allows ADMIN_TOKEN & caller-chosen nickname', async () => {
+test('Shared GITGW_PATCH_API_KEY anonymous mode: requires key when set, rejects ADMIN_TOKEN, allows caller-chosen nickname', async () => {
   const tmp = await fsp.mkdtemp(path.join(os.tmpdir(), 'ggw-sharedkey-test-'));
   const bareRepo = path.join(tmp, 'upstream', 'org', 'shared.git');
   const seedWork = path.join(tmp, 'seed');
@@ -711,14 +707,13 @@ test('Shared PATCH_API_KEY anonymous mode: requires key when set, allows ADMIN_T
     assert.equal(rShared.status, 200);
     assert.equal((await rShared.json()).target_branch, 'anon1/main');
 
-    // ADMIN_TOKEN also passes through
+    // GG-P0-1: ADMIN_TOKEN must NOT be accepted on /patches
     const rAdmin = await fetch(`${url}/org/shared/patches?nickname=maintainer&base_branch=main&create_pr=false`, {
       method: 'POST',
       headers: { Authorization: 'Bearer admin-master-key' },
       body: validPatch,
     });
-    assert.equal(rAdmin.status, 200);
-    assert.equal((await rAdmin.json()).target_branch, 'maintainer/main');
+    assert.equal(rAdmin.status, 401);
   } finally {
     await closeServer(srv);
     await fsp.rm(tmp, { recursive: true, force: true });
@@ -854,41 +849,76 @@ test('P0-3 & P2-1: PatchKeyStore fail-closed on reload failure, inline parse err
   }
 });
 
-test('P1-1: TRUST_PROXY_HEADERS default false, inferBaseUrl validation, and single-pass applyTemplate', () => {
+test('P1-1 & GG-P0-2: GITGW_TRUST_PROXY default false, inferBaseUrl trustedProxies + rightmost hop validation, and single-pass applyTemplate', () => {
   const { inferBaseUrl } = require('../src/app');
   const { applyTemplate } = require('../src/promptRenderer');
 
-  const prev = process.env.TRUST_PROXY_HEADERS;
-  delete process.env.TRUST_PROXY_HEADERS;
+  const prev = process.env.GITGW_TRUST_PROXY;
+  delete process.env.GITGW_TRUST_PROXY;
   try {
     const s = new Settings({ useGhCli: false });
     assert.equal(s.trustProxyHeaders, false);
 
     // Ignores X-Forwarded-* when trustProxyHeaders is false
     const u1 = inferBaseUrl(
-      { headers: { host: '127.0.0.1:8000', 'x-forwarded-proto': 'https', 'x-forwarded-host': 'evil.com' } },
+      {
+        socket: { remoteAddress: '127.0.0.1' },
+        headers: { host: '127.0.0.1:8000', 'x-forwarded-proto': 'https', 'x-forwarded-host': 'evil.com' },
+      },
       s
     );
     assert.equal(u1, 'http://127.0.0.1:8000');
 
-    // When trustProxyHeaders is true, strictly validates proto & host
-    const sTrust = new Settings({ trustProxyHeaders: true, useGhCli: false });
+    // When trustProxyHeaders is true, ONLY trusts X-Forwarded-* from trustedProxies and picks rightmost hop
+    const sTrust = new Settings({ trustProxyHeaders: true, trustProxyHops: 1, trustedProxies: ['127.0.0.1'], useGhCli: false });
     assert.equal(
       inferBaseUrl(
-        { headers: { host: '127.0.0.1:8000', 'x-forwarded-proto': 'https', 'x-forwarded-host': 'gw.example.com:8443' } },
+        {
+          socket: { remoteAddress: '127.0.0.1' },
+          headers: { host: '127.0.0.1:8000', 'x-forwarded-proto': 'https', 'x-forwarded-host': 'gw.example.com:8443' },
+        },
         sTrust
       ),
       'https://gw.example.com:8443'
     );
+    // Untrusted socket IP must ignore X-Forwarded-Proto and X-Forwarded-Host
     assert.equal(
       inferBaseUrl(
-        { headers: { host: '127.0.0.1:8000', 'x-forwarded-proto': 'javascript', 'x-forwarded-host': 'evil.com/inject' } },
+        {
+          socket: { remoteAddress: '203.0.113.5' },
+          headers: { host: '127.0.0.1:8000', 'x-forwarded-proto': 'https', 'x-forwarded-host': 'evil.com' },
+        },
+        sTrust
+      ),
+      'http://127.0.0.1:8000'
+    );
+    // Multi-value X-Forwarded-* must pick rightmost trusted hop, not leftmost client-spoofed value
+    assert.equal(
+      inferBaseUrl(
+        {
+          socket: { remoteAddress: '127.0.0.1' },
+          headers: {
+            host: '127.0.0.1:8000',
+            'x-forwarded-proto': 'http, https',
+            'x-forwarded-host': 'evil.com, gw.example.com',
+          },
+        },
+        sTrust
+      ),
+      'https://gw.example.com'
+    );
+    assert.equal(
+      inferBaseUrl(
+        {
+          socket: { remoteAddress: '127.0.0.1' },
+          headers: { host: '127.0.0.1:8000', 'x-forwarded-proto': 'javascript', 'x-forwarded-host': 'evil.com/inject' },
+        },
         sTrust
       ),
       'http://127.0.0.1:8000'
     );
   } finally {
-    if (prev !== undefined) process.env.TRUST_PROXY_HEADERS = prev;
+    if (prev !== undefined) process.env.GITGW_TRUST_PROXY = prev;
   }
 
   // Single-pass applyTemplate prevents double-expansion
@@ -1360,31 +1390,29 @@ test('Bare cache path keys are deterministic, case-insensitive, collision-free, 
 });
 
 
-test('GIT_OWNER single-instance namespace: owner isolation and /<GIT_OWNER> admin/repos/health/prompt/todo routes', async () => {
+test('GITGW_OWNER single-instance namespace: owner isolation and /<GITGW_OWNER> admin/repos/health/prompt/todo routes', async () => {
   const tmp = await fsp.mkdtemp(path.join(os.tmpdir(), 'ggw-owner-ns-'));
-  const savedGitOwner = process.env.GIT_OWNER;
-  const savedGwOwner = process.env.GIT_GATEWAY_OWNER;
+  const savedGwOwner = process.env.GITGW_OWNER;
+  const savedOldOwner = process.env.GIT_OWNER;
 
   try {
-    // Env var resolution: GIT_OWNER and GIT_GATEWAY_OWNER fallback
-    process.env.GIT_OWNER = 'Hana-ame';
-    delete process.env.GIT_GATEWAY_OWNER;
+    // Env var resolution: GITGW_OWNER only (legacy GIT_OWNER ignored)
+    process.env.GITGW_OWNER = 'Hana-ame';
+    delete process.env.GIT_OWNER;
     const envS1 = new Settings({ inlineRules: ['Hana-ame/*', 'other/*'], useGhCli: false });
     assert.equal(envS1.gitOwner, 'Hana-ame');
     assert.equal(envS1.isRepoAllowed('Hana-ame', 'demo'), true);
     assert.equal(envS1.isRepoAllowed('hana-ame', 'demo'), true);
-    assert.equal(envS1.isRepoAllowed('other', 'demo'), false, 'GIT_OWNER must reject other owners even when in rules');
+    assert.equal(envS1.isRepoAllowed('other', 'demo'), false, 'GITGW_OWNER must reject other owners even when in rules');
 
-    delete process.env.GIT_OWNER;
-    process.env.GIT_GATEWAY_OWNER = 'FallbackOwner';
+    delete process.env.GITGW_OWNER;
+    process.env.GIT_OWNER = 'LegacyOwner';
     const envS2 = new Settings({ inlineRules: ['*/*'], useGhCli: false });
-    assert.equal(envS2.gitOwner, 'FallbackOwner');
-    assert.equal(envS2.isRepoAllowed('fallbackowner', 'demo'), true);
-    assert.equal(envS2.isRepoAllowed('Hana-ame', 'demo'), false);
+    assert.equal(envS2.gitOwner, '', 'legacy GIT_OWNER must not be read');
 
     // Server with gitOwner='Hana-ame' and wildcard rule covering Hana-ame/* + other/secret
+    delete process.env.GITGW_OWNER;
     delete process.env.GIT_OWNER;
-    delete process.env.GIT_GATEWAY_OWNER;
     const settings = new Settings({
       gitOwner: 'Hana-ame',
       adminToken: 'owner-admin-secret',
@@ -1499,8 +1527,8 @@ test('GIT_OWNER single-instance namespace: owner isolation and /<GIT_OWNER> admi
       await closeServer(server);
     }
   } finally {
-    if (savedGitOwner === undefined) delete process.env.GIT_OWNER; else process.env.GIT_OWNER = savedGitOwner;
-    if (savedGwOwner === undefined) delete process.env.GIT_GATEWAY_OWNER; else process.env.GIT_GATEWAY_OWNER = savedGwOwner;
+    if (savedGwOwner === undefined) delete process.env.GITGW_OWNER; else process.env.GITGW_OWNER = savedGwOwner;
+    if (savedOldOwner === undefined) delete process.env.GIT_OWNER; else process.env.GIT_OWNER = savedOldOwner;
     await fsp.rm(tmp, { recursive: true, force: true });
   }
 });
@@ -1696,5 +1724,262 @@ test('P1-3b: spoofed leftmost X-Forwarded-For cannot bypass admin IP lockout beh
     assert.equal(r4.status, 429);
   } finally {
     await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+
+test('GG-P0-1: /patches enforces adminGuard progressive IP lockout (401 -> 429 on 4th failure) without repoPath bug', async () => {
+  const settings = new Settings({
+    adminToken: 'admin-master-token-123456',
+    patchApiKey: 'valid-patch-key-123456',
+    githubToken: 'ghp_test',
+    inlineRules: ['alice/demo'],
+    useGhCli: false,
+  });
+  const srv = createGatewayServer(settings);
+  const url = await listenServer(srv);
+  try {
+    const postPatch = (key) =>
+      fetch(`${url}/alice/demo/patches?nickname=bot1&base_branch=main&create_pr=false`, {
+        method: 'POST',
+        headers: key ? { Authorization: `Bearer ${key}` } : {},
+        body: 'diff --git a/a b/a\n',
+      });
+
+    // ADMIN_TOKEN must be rejected (401), counting toward lockout
+    assert.equal((await postPatch('admin-master-token-123456')).status, 401);
+    assert.equal((await postPatch('wrong-2')).status, 401);
+    assert.equal((await postPatch('wrong-3')).status, 401);
+
+    // 4th failed attempt triggers 429 lockout
+    const r4 = await postPatch('wrong-4');
+    assert.equal(r4.status, 429);
+    const body4 = await r4.json();
+    assert.equal(body4.repo, 'alice/demo');
+
+    // Subsequent attempt even with valid patch key is locked with 429
+    const r5 = await postPatch('valid-patch-key-123456');
+    assert.equal(r5.status, 429);
+  } finally {
+    await closeServer(srv);
+  }
+});
+
+
+test('GITGW_NO_AUTH & startup fail-closed validation: enforces strong GITGW_ADMIN_TOKEN by default, bypasses auth in NO_AUTH while preserving security guards', async () => {
+  const { spawnSync } = require('node:child_process');
+  const { validateStartup } = require('../index');
+  const { isAllowedLogRedirectUrl } = require('../src/githubClient');
+
+  // 1) GITGW_NO_AUTH only accepts true/1 (not yes/on)
+  const savedNoAuth = process.env.GITGW_NO_AUTH;
+  try {
+    process.env.GITGW_NO_AUTH = 'yes';
+    assert.equal(new Settings({ useGhCli: false }).noAuth, false);
+    process.env.GITGW_NO_AUTH = 'on';
+    assert.equal(new Settings({ useGhCli: false }).noAuth, false);
+    process.env.GITGW_NO_AUTH = 'true';
+    assert.equal(new Settings({ useGhCli: false }).noAuth, true);
+    process.env.GITGW_NO_AUTH = '1';
+    assert.equal(new Settings({ useGhCli: false }).noAuth, true);
+  } finally {
+    if (savedNoAuth === undefined) delete process.env.GITGW_NO_AUTH;
+    else process.env.GITGW_NO_AUTH = savedNoAuth;
+  }
+
+  // 2) validateStartup fail-closed checks
+  assert.throws(() => validateStartup(new Settings({ adminToken: '', noAuth: false, useGhCli: false })), /GITGW_ADMIN_TOKEN/);
+  assert.throws(() => validateStartup(new Settings({ adminToken: 'short-token', noAuth: false, useGhCli: false })), /GITGW_ADMIN_TOKEN/);
+  assert.throws(() => validateStartup(new Settings({ adminToken: 'change-me-123456789012345', noAuth: false, useGhCli: false })), /GITGW_ADMIN_TOKEN/);
+  assert.equal(validateStartup(new Settings({ adminToken: 'strong-random-token-123456', noAuth: false, useGhCli: false })).ok, true);
+
+  const noAuthCheck = validateStartup(new Settings({ adminToken: '', noAuth: true, useGhCli: false }));
+  assert.equal(noAuthCheck.ok, true);
+  assert.match(noAuthCheck.warning, /WARN: \[git-gateway\] RUNNING IN EXPLICIT NO-AUTH MODE \(CI\/SELF-TEST ONLY\)/);
+
+  // 3) Process entrypoint index.js exits 1 when GITGW_ADMIN_TOKEN is missing/weak in default mode
+  const resExit = spawnSync(process.execPath, [path.join(__dirname, '..', 'index.js')], {
+    env: { ...process.env, GITGW_ADMIN_TOKEN: 'change-me-weak-token-12345', GITGW_NO_AUTH: 'false' },
+    encoding: 'utf-8',
+  });
+  assert.equal(resExit.status, 1);
+  assert.match(resExit.stderr, /GITGW_ADMIN_TOKEN/);
+
+  // 4) Runtime behavior with noAuth: true
+  const settings = new Settings({
+    noAuth: true,
+    adminToken: '',
+    patchAuthRequired: true,
+    patchApiKey: 'required-key',
+    inlineRules: ['alice/demo'],
+    useGhCli: false,
+  });
+  const srv = createGatewayServer(settings);
+  const url = await listenServer(srv);
+  try {
+    // /health reports no_auth: true
+    const health = await (await fetch(`${url}/health`)).json();
+    assert.equal(health.no_auth, true);
+
+    // /admin/* bypasses auth
+    const adminPut = await fetch(`${url}/admin/prompt`, {
+      method: 'PUT',
+      body: 'no-auth global prompt',
+    });
+    assert.equal(adminPut.status, 200);
+
+    // git-receive-pack read-only block MUST STILL be active
+    const pushBlock = await fetch(`${url}/alice/demo.git/git-receive-pack`, { method: 'POST' });
+    assert.equal(pushBlock.status, 403);
+
+    // CI poisoning block MUST STILL be active (and /patches auth is bypassed so it reaches patch validation -> 403, not 401)
+    const ciPoison = await fetch(`${url}/alice/demo/patches?nickname=bot1&base_branch=main&create_pr=false`, {
+      method: 'POST',
+      body: [
+        'diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml',
+        'new file mode 100644',
+        '--- /dev/null',
+        '+++ b/.github/workflows/ci.yml',
+        '@@ -0,0 +1 @@',
+        '+name: pwn',
+        '',
+      ].join('\n'),
+    });
+    assert.equal(ciPoison.status, 403);
+
+    // Log redirect SSRF check MUST STILL be active
+    assert.equal(isAllowedLogRedirectUrl('http://169.254.169.254/latest/meta-data/', 'https://api.github.com'), false);
+  } finally {
+    await closeServer(srv);
+  }
+});
+
+
+test('P1/P2 fixes: X-Real-IP gated by GITGW_TRUST_X_REAL_IP, gitOwner namespace gate, scoped git extraHeader, lowercase store keys, PR logs cap, VERSION & /fn/manage', async () => {
+  const { VERSION } = require('../src/app');
+  const { GitPatchEngine } = require('../src/gitOps');
+  const { ContentStore } = require('../src/store');
+  const { GitHubClient } = require('../src/githubClient');
+  const { renderAdminHtml } = require('../src/adminUi');
+
+  // 1) VERSION & adminUi /fn/manage link
+  assert.equal(VERSION, '3.2.0-node');
+  const html = renderAdminHtml();
+  assert.match(html, /href="\/fn\/manage"/);
+  assert.equal(html.includes('href="/manage/"'), false);
+
+  // 2) Domain-scoped http.<githubWebBase>/.extraHeader in GitPatchEngine
+  const s = new Settings({
+    githubWebBase: 'https://github.com',
+    githubToken: 'ghp_scoped_tok',
+    inlineRules: ['Alice/Demo'],
+    useGhCli: false,
+  });
+  const engine = new GitPatchEngine(s);
+  const env = engine._gitEnv({ withAuth: true });
+  const kv = {};
+  for (let i = 0; i < Number(env.GIT_CONFIG_COUNT); i++) {
+    kv[env[`GIT_CONFIG_KEY_${i}`]] = env[`GIT_CONFIG_VALUE_${i}`];
+  }
+  assert.equal(kv['http.extraHeader'], undefined, 'global http.extraHeader must not be used');
+  assert.match(kv['http.https://github.com/.extraHeader'] || '', /^Authorization: Basic /);
+
+  // 3) ContentStore normalizes repo keys to lowercase
+  const store = new ContentStore(null);
+  store.setTodo('Alice', 'Demo', '- lowercase key test');
+  assert.equal(store.getTodo('alice', 'demo').content, '- lowercase key test');
+  store.setRepoPrompt('ALICE', 'DEMO', 'prompt v1');
+  assert.equal(store.getRepoPrompt('alice', 'demo').content, 'prompt v1');
+  assert.equal(store.deleteRepoPrompt('alice', 'demo'), true);
+
+  // 4) Single-user namespace route disabled when gitOwner is empty
+  const srvNoOwner = createGatewayServer(s);
+  const urlNoOwner = await listenServer(srvNoOwner);
+  try {
+    const nsHealth = await fetch(`${urlNoOwner}/Alice/health`);
+    assert.equal(nsHealth.status, 403); // dispatched as repo Alice/health, not namespace health
+  } finally {
+    await closeServer(srvNoOwner);
+  }
+
+  // 5) X-Real-IP ignored by default (trustXRealIp: false) so spoofing X-Real-IP cannot bypass lockout
+  const sXff = new Settings({
+    adminToken: 'real-secret-token-1234',
+    trustProxyHeaders: true,
+    trustProxyHops: 1,
+    trustedProxies: ['127.0.0.1', '::1'],
+    trustXRealIp: false,
+    useGhCli: false,
+  });
+  const srvXff = createGatewayServer(sXff);
+  const urlXff = await listenServer(srvXff);
+  try {
+    for (let i = 1; i <= 3; i++) {
+      const r = await fetch(`${urlXff}/admin/prompt`, {
+        headers: {
+          Authorization: 'Bearer wrong',
+          'X-Real-IP': `198.51.100.${i}`,
+          'X-Forwarded-For': '203.0.113.88',
+        },
+      });
+      assert.equal(r.status, 401);
+    }
+    const r4 = await fetch(`${urlXff}/admin/prompt`, {
+      headers: {
+        Authorization: 'Bearer wrong',
+        'X-Real-IP': '198.51.100.99',
+        'X-Forwarded-For': '203.0.113.88',
+      },
+    });
+    assert.equal(r4.status, 429);
+  } finally {
+    await closeServer(srvXff);
+  }
+
+  // 6) GitHubClient.getPrLogs caps job count (10) and total bytes (4 MiB)
+  const mockJobs = Array.from({ length: 15 }, (_, idx) => ({
+    id: idx + 1,
+    name: `job-${idx + 1}`,
+    status: 'completed',
+    conclusion: 'success',
+    steps: [],
+  }));
+  const mockGh = http.createServer((req, res) => {
+    const u = new URL(req.url, 'http://127.0.0.1');
+    if (u.pathname === '/repos/alice/demo/pulls/1') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ number: 1, head: { sha: 'abc1234' } }));
+      return;
+    }
+    if (u.pathname.endsWith('/actions/runs')) {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ workflow_runs: [{ id: 10, workflow_id: 1, name: 'CI', run_number: 1, run_attempt: 1 }] }));
+      return;
+    }
+    if (u.pathname.endsWith('/actions/runs/10/jobs')) {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ jobs: mockJobs }));
+      return;
+    }
+    if (u.pathname.includes('/actions/jobs/') && u.pathname.endsWith('/logs')) {
+      res.writeHead(200, { 'Content-Type': 'text/plain' });
+      res.end('x'.repeat(200) + '\n');
+      return;
+    }
+    res.writeHead(404);
+    res.end('{}');
+  });
+  const mockGhUrl = await listenServer(mockGh);
+  try {
+    const gh = new GitHubClient(new Settings({ githubApiBase: mockGhUrl, useGhCli: false }));
+    const resMaxJobs = await gh.getPrLogs('alice', 'demo', 1, { tail: 0, includeAll: true });
+    assert.equal(resMaxJobs.job_count, 10, 'getPrLogs must cap job count to 10');
+    assert.equal(resMaxJobs.truncated, true);
+
+    const resMaxBytes = await gh.getPrLogs('alice', 'demo', 1, { tail: 0, includeAll: true, maxTotalBytes: 350 });
+    assert.equal(resMaxBytes.truncated, true);
+    assert.ok(resMaxBytes.job_count <= 2, 'getPrLogs must stop once total byte cap is reached');
+  } finally {
+    await closeServer(mockGh);
   }
 });

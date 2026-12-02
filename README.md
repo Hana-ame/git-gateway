@@ -1,4 +1,4 @@
-# git-gateway — 零权限 AI Agent 众包中转网关（v3.2.0）
+# git-gateway — 零权限 AI Agent 众包中转网关（v3.3.0）
 
 [![CI](https://github.com/Hana-ame/git-gateway/actions/workflows/ci.yml/badge.svg)](https://github.com/Hana-ame/git-gateway/actions/workflows/ci.yml)
 

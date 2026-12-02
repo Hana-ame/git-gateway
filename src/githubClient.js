@@ -6,6 +6,8 @@ const net = require('net');
 const ANSI_ESCAPE_RE = /\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])/g;
 const FAILURE_CONCLUSIONS = new Set(['failure', 'timed_out', 'cancelled', 'action_required', 'startup_failure']);
 const SUCCESS_CONCLUSIONS = new Set(['success', 'neutral', 'skipped']);
+const MAX_PR_LOG_JOBS = 10;
+const MAX_PR_LOG_TOTAL_BYTES = 4 * 1024 * 1024;
 
 class GitHubAPIError extends Error {
   constructor(statusCode, message) {
@@ -457,16 +459,28 @@ class GitHubClient {
     };
   }
 
-  async getPrLogs(owner, repo, prNumber, { tail = 200, includeAll = false } = {}) {
+  async getPrLogs(
+    owner,
+    repo,
+    prNumber,
+    { tail = 200, includeAll = false, maxJobs = MAX_PR_LOG_JOBS, maxTotalBytes = MAX_PR_LOG_TOTAL_BYTES } = {}
+  ) {
     const pr = await this.getPr(owner, repo, prNumber);
     const headSha = String((pr.head && pr.head.sha) || '');
     if (!headSha) throw new GitHubAPIError(404, `PR #${prNumber} has no head commit SHA`);
 
     const jobs = await this.getWorkflowJobsForSha(owner, repo, headSha);
     const targetJobs = includeAll ? jobs : jobs.filter((j) => FAILURE_CONCLUSIONS.has(j.conclusion));
+    const cappedJobs = targetJobs.slice(0, Math.max(1, maxJobs));
+    let truncated = targetJobs.length > cappedJobs.length;
+    let totalBytes = 0;
 
     const entries = [];
-    for (const job of targetJobs) {
+    for (const job of cappedJobs) {
+      if (totalBytes >= maxTotalBytes) {
+        truncated = true;
+        break;
+      }
       const jid = Number(job.id);
       const failedSteps = (job.steps || [])
         .filter((s) => FAILURE_CONCLUSIONS.has(s.conclusion))
@@ -477,6 +491,16 @@ class GitHubClient {
       } catch (err) {
         logText = `(unable to fetch log for job ${jid}: ${err.message})`;
       }
+      const logBuf = Buffer.from(String(logText || ''), 'utf-8');
+      const remaining = maxTotalBytes - totalBytes;
+      if (logBuf.length > remaining) {
+        logText = logBuf.subarray(0, remaining).toString('utf-8') +
+          `\n... (PR logs truncated at ${maxTotalBytes} bytes total limit) ...\n`;
+        totalBytes = maxTotalBytes;
+        truncated = true;
+      } else {
+        totalBytes += logBuf.length;
+      }
       entries.push({
         job_id: jid,
         name: job.name,
@@ -486,6 +510,7 @@ class GitHubClient {
         failed_steps: failedSteps,
         log: logText,
       });
+      if (truncated && totalBytes >= maxTotalBytes) break;
     }
 
     return {
@@ -494,6 +519,8 @@ class GitHubClient {
       pr_number: prNumber,
       head_sha: headSha,
       job_count: entries.length,
+      total_jobs_matched: targetJobs.length,
+      truncated,
       jobs: entries,
     };
   }

@@ -82,7 +82,7 @@ class ContentStore {
     }
     if (!this._persistent) {
       console.warn(
-        `[git-gateway] content persistence DISABLED (${this._degradedReason || 'CONTENT_DIR not configured'}) — Admin prompts/TODOs will be lost on restart`
+        `[git-gateway] content persistence DISABLED (${this._degradedReason || 'GITGW_CONTENT_DIR not configured'}) — Admin prompts/TODOs will be lost on restart`
       );
     }
   }
@@ -157,7 +157,7 @@ class ContentStore {
       if (raw[key] && typeof raw[key] === 'object') {
         for (const [k, v] of Object.entries(raw[key])) {
           if (v && typeof v === 'object' && typeof v.content === 'string') {
-            state[key][k] = v;
+            state[key][k.toLowerCase()] = v;
           }
         }
       }
@@ -237,7 +237,7 @@ class ContentStore {
 
   getRepoPrompt(owner, repo) {
     const st = this._snapshot();
-    const key = `${owner}/${repo}`;
+    const key = `${owner}/${repo}`.toLowerCase();
     if (st.repo_prompts[key]) return { ...st.repo_prompts[key], scope: 'repo' };
     if (st.global_prompt) return { ...st.global_prompt, scope: 'global' };
     return { content: DEFAULT_GLOBAL_PROMPT, updated_at: null, is_default: true, scope: 'builtin_default' };
@@ -245,7 +245,7 @@ class ContentStore {
 
   getTodo(owner, repo) {
     const st = this._snapshot();
-    const key = `${owner}/${repo}`;
+    const key = `${owner}/${repo}`.toLowerCase();
     if (st.repo_todos[key]) return { ...st.repo_todos[key] };
     return { content: DEFAULT_TODO_TEMPLATE, updated_at: null, is_default: true };
   }
@@ -257,14 +257,14 @@ class ContentStore {
   }
 
   setRepoPrompt(owner, repo, content) {
-    const key = `${owner}/${repo}`;
+    const key = `${owner}/${repo}`.toLowerCase();
     const entry = { content, updated_at: new Date().toISOString(), is_default: false, scope: 'repo' };
     this._mutate((st) => { st.repo_prompts[key] = { ...entry }; });
     return entry;
   }
 
   deleteRepoPrompt(owner, repo) {
-    const key = `${owner}/${repo}`;
+    const key = `${owner}/${repo}`.toLowerCase();
     let removed = false;
     this._mutate((st) => {
       if (Object.prototype.hasOwnProperty.call(st.repo_prompts, key)) {
@@ -276,7 +276,7 @@ class ContentStore {
   }
 
   setTodo(owner, repo, content) {
-    const key = `${owner}/${repo}`;
+    const key = `${owner}/${repo}`.toLowerCase();
     const entry = { content, updated_at: new Date().toISOString(), is_default: false };
     this._mutate((st) => { st.repo_todos[key] = { ...entry }; });
     return entry;

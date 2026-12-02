@@ -69,7 +69,7 @@ const TEST_TIMEOUT_MS = 300_000;
     }
 `,
     replace: ``,
-    guardTest: 'configured GITHUB_TOKEN wins over host gh CLI credentials',
+    guardTest: 'configured GITGW_GH_TOKEN wins over host gh CLI credentials',
   },
   {
     id: 'blocked-paths-env-noop',
@@ -77,9 +77,9 @@ const TEST_TIMEOUT_MS = 300_000;
     description:
       '让环境变量重新被忽略（修复前的 no-op 行为），只认内置默认值',
     file: 'src/config.js',
-    find: `  const raw = String(env.BLOCKED_PATCH_PATHS || '')`,
+    find: `  const raw = String(env.GITGW_BLOCKED_PATCH_PATHS || '')`,
     replace: `  const raw = String('')`,
-    guardTest: 'BLOCKED_PATCH_PATHS env is honoured',
+    guardTest: 'GITGW_BLOCKED_PATCH_PATHS env is honoured',
   },
   {
     id: 'patch-key-auth-bypass',
