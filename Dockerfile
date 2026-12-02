@@ -25,10 +25,11 @@ RUN mkdir -p /var/lib/git-gateway/content /home/node/.config/gh \
 
 USER node
 EXPOSE 8000
-ENV GATEWAY_HOST=0.0.0.0 \
-    GATEWAY_PORT=8000 \
-    CONTENT_DIR=/var/lib/git-gateway/content \
-    REPO_RULES_FILE=/app/repos.txt \
-    GH_CONFIG_DIR=/home/node/.config/gh
+# 变量名统一 GITGW_* 前缀（v3.3.0 起 unprefixed 名称一律不再读取）。
+ENV GITGW_HOST=0.0.0.0 \
+    GITGW_PORT=8000 \
+    GITGW_CONTENT_DIR=/var/lib/git-gateway/content \
+    GITGW_REPO_RULES_FILE=/app/repos.txt \
+    GITGW_GH_CONFIG_DIR=/home/node/.config/gh
 
 CMD ["node", "index.js"]

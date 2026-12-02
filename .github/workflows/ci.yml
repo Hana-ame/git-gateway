@@ -88,7 +88,7 @@ jobs:
       - name: /health boots and reports content_store
         run: |
           set -euo pipefail
-          ADMIN_TOKEN=dummy-admin-token GITHUB_TOKEN=dummy-token GATEWAY_PORT=8123 \
+          GITGW_ADMIN_TOKEN=dummy-admin-token GITGW_GH_TOKEN=dummy-token GITGW_PORT=8123 \
             node index.js > /tmp/gw.log 2>&1 &
           for i in $(seq 1 30); do
             curl -fsS http://127.0.0.1:8123/health > /tmp/health.json 2>/dev/null && break
@@ -109,14 +109,14 @@ jobs:
           "
           kill %1 2>/dev/null || true
 
-      # /<GIT_OWNER> 是单实例模式的对外入口：浏览器要拿到管理页，程序化客户端要拿到
+      # /<GITGW_OWNER> 是单实例模式的对外入口：浏览器要拿到管理页，程序化客户端要拿到
       # service 描述。它曾经只处理 health/repos/admin 子路径，裸路径掉进仓库分发器返回
       # 404（下游 atlas 的 smoke 才发现）。这条守卫把它钉在网关自己的 CI 里。
       - name: Owner namespace entrypoint responds (${{ github.event.repository.name }})
         run: |
           set -euo pipefail
-          GIT_OWNER=Hana-ame ADMIN_TOKEN=dummy-admin-token GITHUB_TOKEN=dummy-token \
-            GATEWAY_PORT=8124 node index.js > /tmp/gw-owner.log 2>&1 &
+          GITGW_OWNER=Hana-ame GITGW_ADMIN_TOKEN=dummy-admin-token GITGW_GH_TOKEN=dummy-token \
+            GITGW_PORT=8124 node index.js > /tmp/gw-owner.log 2>&1 &
           for i in $(seq 1 30); do
             curl -fsS http://127.0.0.1:8124/health > /dev/null 2>&1 && break
             if [ "$i" -eq 30 ]; then
@@ -146,7 +146,7 @@ jobs:
             *) echo "::error::admin shell does not identify itself"; exit 1 ;;
           esac
           case "$html" in
-            *dummy-admin-token*) echo "::error::admin shell leaked ADMIN_TOKEN into HTML"; exit 1 ;;
+            *dummy-admin-token*) echo "::error::admin shell leaked GITGW_ADMIN_TOKEN into HTML"; exit 1 ;;
             *) ;;
           esac
           echo "✓ /<owner> serves the admin shell without secrets"
@@ -204,8 +204,8 @@ jobs:
             --read-only \
             --tmpfs /tmp:rw,noexec,nosuid,size=512m \
             --security-opt no-new-privileges:true \
-            -e GITHUB_TOKEN=dummy-token-for-smoke-test \
-            -e ADMIN_TOKEN=dummy-admin-token \
+            -e GITGW_GH_TOKEN=dummy-token-for-smoke-test \
+            -e GITGW_ADMIN_TOKEN=dummy-admin-token \
             git-gateway:ci
           for i in $(seq 1 30); do
             curl -fsS http://127.0.0.1:8000/health >/dev/null 2>&1 && break
@@ -237,8 +237,8 @@ jobs:
               --read-only \
               --tmpfs /tmp:rw,noexec,nosuid,size=512m \
               -v gwdata:/var/lib/git-gateway \
-              -e GITHUB_TOKEN=dummy-token-for-smoke-test \
-              -e ADMIN_TOKEN=dummy-admin-token \
+              -e GITGW_GH_TOKEN=dummy-token-for-smoke-test \
+              -e GITGW_ADMIN_TOKEN=dummy-admin-token \
               git-gateway:ci >/dev/null
             for i in $(seq 1 30); do
               curl -fsS http://127.0.0.1:8000/health >/dev/null 2>&1 && return 0
@@ -263,7 +263,7 @@ jobs:
           docker rm -f gw >/dev/null 2>&1 || true
           docker volume rm -f gwdata >/dev/null 2>&1 || true
 
-      - name: Unwritable CONTENT_DIR degrades to memory and says so
+      - name: Unwritable GITGW_CONTENT_DIR degrades to memory and says so
         run: |
           set -euo pipefail
           docker rm -f gw >/dev/null 2>&1 || true
@@ -271,14 +271,14 @@ jobs:
             -p 127.0.0.1:8000:8000 \
             --read-only \
             --tmpfs /tmp:rw,noexec,nosuid,size=512m \
-            -e CONTENT_DIR=/app/ro-content \
-            -e GITHUB_TOKEN=dummy-token-for-smoke-test \
-            -e ADMIN_TOKEN=dummy-admin-token \
+            -e GITGW_CONTENT_DIR=/app/ro-content \
+            -e GITGW_GH_TOKEN=dummy-token-for-smoke-test \
+            -e GITGW_ADMIN_TOKEN=dummy-admin-token \
             git-gateway:ci >/dev/null
           for i in $(seq 1 30); do
             curl -fsS http://127.0.0.1:8000/health >/dev/null 2>&1 && break
             if [ "$i" -eq 30 ]; then
-              echo "::error::gateway did not start with an unwritable CONTENT_DIR"
+              echo "::error::gateway did not start with an unwritable GITGW_CONTENT_DIR"
               docker logs gw
               exit 1
             fi
