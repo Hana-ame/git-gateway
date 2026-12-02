@@ -5,7 +5,7 @@
   "main": "index.js",
   "scripts": {
     "start": "node index.js",
-    "test": "node --test tests/gateway.test.js",
+    "test": "node --test tests/*.test.js",
     "test:mutation": "node scripts/security-mutations.mjs"
   },
   "engines": {
