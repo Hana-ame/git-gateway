@@ -1,0 +1,6 @@
+# git-gateway 贡献者提交密钥文件（纯文本格式，修改后自动热重载）
+# 每行格式：<nickname>=<key> [允许的仓库列表，逗号分隔，支持通配符，留空表示允许全部白名单仓库]
+# 也支持 <nickname>:<key> 写法；以 # 开头的行与空行会被忽略。
+
+alice=sk_replace_with_alice_random_key Hana-ame/elyfn,Hana-ame/git-gateway
+bob=sk_replace_with_bob_random_key

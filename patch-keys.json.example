@@ -1,0 +1,7 @@
+{
+  "alice": {
+    "key": "sk_replace_with_alice_random_key",
+    "repos": ["Hana-ame/elyfn", "Hana-ame/git-gateway"]
+  },
+  "bob": "sk_replace_with_bob_random_key"
+}
