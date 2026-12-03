@@ -189,62 +189,162 @@ class ContentStore {
     }
   }
 
-  _withFileLock(fn) {
+  _isLockStale(lockPath, staleMs) {
+    let st;
+    try {
+      st = fs.statSync(lockPath);
+    } catch {
+      return { stale: false, ino: null };
+    }
+    const ageMs = Date.now() - st.mtimeMs;
+    if (ageMs > staleMs) {
+      return { stale: true, ino: st.ino };
+    }
+    if (ageMs > 500) {
+      try {
+        const raw = fs.readFileSync(lockPath, 'utf-8').trim();
+        const pid = Number(raw.split(':')[0]);
+        if (Number.isInteger(pid) && pid > 1 && pid !== process.pid) {
+          try {
+            process.kill(pid, 0);
+          } catch (killErr) {
+            if (killErr && killErr.code === 'ESRCH') {
+              return { stale: true, ino: st.ino };
+            }
+          }
+        }
+      } catch {
+        // Ignore transient read errors while lock is being written
+      }
+    }
+    return { stale: false, ino: st.ino };
+  }
+
+  _tryReclaimStaleLock(lockPath, staleMs) {
+    const check = this._isLockStale(lockPath, staleMs);
+    if (!check.stale || check.ino === null) return false;
+    // Re-verify inode immediately before atomic rename so concurrent waiters never
+    // unlink a freshly acquired lock owned by another process (fixes F-14 TOCTOU).
+    try {
+      const st2 = fs.statSync(lockPath);
+      if (st2.ino !== check.ino) return false;
+      const stalePath = `${lockPath}.stale.${process.pid}.${crypto.randomBytes(6).toString('hex')}`;
+      fs.renameSync(lockPath, stalePath);
+      try { fs.unlinkSync(stalePath); } catch { /* ignore */ }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  _releaseFileLock(lockPath, lockFd, myIno) {
+    if (typeof lockFd === 'number' && lockFd >= 0) {
+      try { fs.closeSync(lockFd); } catch { /* ignore */ }
+    }
+    try {
+      // Only unlink if the lock file still has our exact inode (never delete a newer holder's lock).
+      const st = fs.statSync(lockPath);
+      if (myIno === null || st.ino === myIno) {
+        fs.unlinkSync(lockPath);
+      }
+    } catch { /* ignore */ }
+  }
+
+  _tryAcquireLockOnce(lockPath) {
+    const lockFd = fs.openSync(lockPath, 'wx');
+    const token = crypto.randomBytes(8).toString('hex');
+    fs.writeFileSync(lockFd, `${process.pid}:${Date.now()}:${token}\n`, 'utf-8');
+    let myIno = null;
+    try {
+      myIno = fs.fstatSync(lockFd).ino;
+    } catch { /* ignore */ }
+    return { lockFd, myIno };
+  }
+
+  _withFileLock(fn, { staleMs = 15_000, maxAttempts = 40 } = {}) {
     if (!this._persistent || !this._dir) return fn();
     const lockPath = path.join(this._dir, '.content.lock');
-    const STALE_MS = 15_000;
-    const MAX_ATTEMPTS = 40;
-    let lockFd = null;
-    for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt += 1) {
+    let handle = null;
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
       try {
-        lockFd = fs.openSync(lockPath, 'wx');
-        fs.writeFileSync(lockFd, `${process.pid}:${Date.now()}
-`, 'utf-8');
+        handle = this._tryAcquireLockOnce(lockPath);
         break;
       } catch (err) {
         if (err && err.code === 'EEXIST') {
-          try {
-            const st = fs.statSync(lockPath);
-            if (Date.now() - st.mtimeMs > STALE_MS) {
-              fs.unlinkSync(lockPath);
-              continue;
-            }
-          } catch {
+          if (this._tryReclaimStaleLock(lockPath, staleMs)) {
             continue;
           }
-          // Brief synchronous backoff (5ms via Atomics.wait)
           Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5);
           continue;
         }
         throw err;
       }
     }
-    if (lockFd === null) {
+    if (!handle) {
       throw new Error('Failed to acquire .content.lock within timeout');
     }
     try {
       return fn();
     } finally {
-      try { fs.closeSync(lockFd); } catch { /* ignore */ }
-      try { fs.unlinkSync(lockPath); } catch { /* ignore */ }
+      this._releaseFileLock(lockPath, handle.lockFd, handle.myIno);
     }
   }
 
-  _mutate(fn) {
-    return this._withFileLock(() => {
-      if (this._persistent) {
-        try {
-          this._reload(true);
-        } catch (err) {
-          this._lastError = `runtime reload failed, quarantining corrupt store: ${err.message}`;
-          this._quarantine();
+  async _withFileLockAsync(fn, { staleMs = 15_000, maxAttempts = 60, baseDelayMs = 5 } = {}) {
+    if (!this._persistent || !this._dir) return await fn();
+    const lockPath = path.join(this._dir, '.content.lock');
+    let handle = null;
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      try {
+        handle = this._tryAcquireLockOnce(lockPath);
+        break;
+      } catch (err) {
+        if (err && err.code === 'EEXIST') {
+          if (this._tryReclaimStaleLock(lockPath, staleMs)) {
+            continue;
+          }
+          // Non-blocking jittered backoff so concurrent admin writes never freeze the event loop (F-14).
+          const jitter = Math.floor(Math.random() * 6);
+          const delayMs = Math.min(25, baseDelayMs + Math.floor(attempt / 4) * 2 + jitter);
+          await new Promise((resolve) => setTimeout(resolve, delayMs));
+          continue;
         }
+        throw err;
       }
-      const nextState = cloneState(this._state);
-      fn(nextState);
-      this._writeAtomic(nextState);
-      this._state = nextState;
-    });
+    }
+    if (!handle) {
+      throw new Error('Failed to acquire .content.lock within timeout');
+    }
+    try {
+      return await fn();
+    } finally {
+      this._releaseFileLock(lockPath, handle.lockFd, handle.myIno);
+    }
+  }
+
+  _applyMutation(fn) {
+    if (this._persistent) {
+      try {
+        this._reload(true);
+      } catch (err) {
+        this._lastError = `runtime reload failed, quarantining corrupt store: ${err.message}`;
+        this._quarantine();
+      }
+    }
+    const nextState = cloneState(this._state);
+    fn(nextState);
+    this._writeAtomic(nextState);
+    this._state = nextState;
+    this._lastError = null;
+    return true;
+  }
+
+  _mutate(fn) {
+    return this._withFileLock(() => this._applyMutation(fn));
+  }
+
+  async _mutateAsync(fn) {
+    return this._withFileLockAsync(() => this._applyMutation(fn));
   }
 
   _snapshot() {
@@ -322,6 +422,38 @@ class ContentStore {
     const key = `${owner}/${repo}`.toLowerCase();
     const entry = { content, updated_at: new Date().toISOString(), is_default: false };
     this._mutate((st) => { st.repo_todos[key] = { ...entry }; });
+    return entry;
+  }
+
+  async setGlobalPromptAsync(content) {
+    const entry = { content, updated_at: new Date().toISOString(), is_default: false };
+    await this._mutateAsync((st) => { st.global_prompt = { ...entry }; });
+    return entry;
+  }
+
+  async setRepoPromptAsync(owner, repo, content) {
+    const key = `${owner}/${repo}`.toLowerCase();
+    const entry = { content, updated_at: new Date().toISOString(), is_default: false, scope: 'repo' };
+    await this._mutateAsync((st) => { st.repo_prompts[key] = { ...entry }; });
+    return entry;
+  }
+
+  async deleteRepoPromptAsync(owner, repo) {
+    const key = `${owner}/${repo}`.toLowerCase();
+    let removed = false;
+    await this._mutateAsync((st) => {
+      if (Object.prototype.hasOwnProperty.call(st.repo_prompts, key)) {
+        delete st.repo_prompts[key];
+        removed = true;
+      }
+    });
+    return removed;
+  }
+
+  async setTodoAsync(owner, repo, content) {
+    const key = `${owner}/${repo}`.toLowerCase();
+    const entry = { content, updated_at: new Date().toISOString(), is_default: false };
+    await this._mutateAsync((st) => { st.repo_todos[key] = { ...entry }; });
     return entry;
   }
 }

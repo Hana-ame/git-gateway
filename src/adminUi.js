@@ -1,7 +1,8 @@
 // src/adminUi.js — Lightweight self-contained Developer/Admin UI for git-gateway (/admin/)
 'use strict';
 
-function renderAdminHtml() {
+function renderAdminHtml({ nonce = '' } = {}) {
+  const nonceAttr = nonce ? ` nonce="${String(nonce).replace(/"/g, '')}"` : '';
   return `<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -97,7 +98,7 @@ function renderAdminHtml() {
       <div id="repoStatus" class="status muted"></div>
     </section>
   </main>
-  <script>
+  <script${nonceAttr}>
     const KEY_STORE = 'ggw_admin_token';
     const BASE_PREFIX = (() => {
       const p = String(window.location.pathname || '').replace(/\/+$/, '');

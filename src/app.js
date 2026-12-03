@@ -1,6 +1,7 @@
 // src/app.js — Zero-dependency Node.js HTTP server & route dispatcher for git-gateway
 'use strict';
 
+const crypto = require('crypto');
 const http = require('http');
 const { isValidRepoSegment } = require('./config');
 const { ContentStore } = require('./store');
@@ -19,12 +20,20 @@ const JOB_LOGS_RE = /^actions\/jobs\/(\d+)\/logs$/;
 
 const VALID_HOST_RE = /^(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*|\[[0-9A-Fa-f:]+\])(?::(\d{1,5}))?$/;
 
-const ADMIN_SECURITY_HEADERS = {
-  'X-Frame-Options': 'DENY',
-  'X-Content-Type-Options': 'nosniff',
-  'Cache-Control': 'no-store',
-  'Content-Security-Policy': "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; frame-ancestors 'none'",
-};
+function buildAdminSecurityHeaders(nonce) {
+  const scriptSrc = nonce ? `'nonce-${nonce}'` : "'unsafe-inline'";
+  return {
+    'X-Frame-Options': 'DENY',
+    'X-Content-Type-Options': 'nosniff',
+    'Cache-Control': 'no-store',
+    'Content-Security-Policy': `default-src 'self'; script-src 'self' ${scriptSrc}; style-src 'unsafe-inline'; frame-ancestors 'none'`,
+  };
+}
+
+function sendAdminHtml(res) {
+  const nonce = crypto.randomBytes(16).toString('base64');
+  return sendText(res, 200, renderAdminHtml({ nonce }), 'text/html; charset=utf-8', buildAdminSecurityHeaders(nonce));
+}
 
 function sendJson(res, status, data, extraHeaders = {}) {
   const body = JSON.stringify(data);
@@ -580,7 +589,7 @@ function createGatewayHandler(settings) {
             !wantsJson(req, urlObj) &&
             String(req.headers.accept || '').toLowerCase().includes('text/html')
           ) {
-            return sendText(res, 200, renderAdminHtml(), 'text/html; charset=utf-8', ADMIN_SECURITY_HEADERS);
+            return sendAdminHtml(res);
           }
           const auth = verifyAdmin(req, settings, adminGuard);
           if (!auth.ok) return sendJson(res, auth.status, { ok: false, detail: auth.error });
@@ -595,7 +604,7 @@ function createGatewayHandler(settings) {
             const body = await readContentBody(req);
             if (!body.ok) return sendJson(res, body.status, { ok: false, detail: body.error });
             if (!body.content.trim()) return sendJson(res, 400, { ok: false, detail: 'prompt content cannot be empty' });
-            return sendJson(res, 200, { ok: true, ...store.setGlobalPrompt(body.content) });
+            return sendJson(res, 200, { ok: true, ...(await store.setGlobalPromptAsync(body.content)) });
           }
           return sendJson(res, 405, { ok: false, detail: 'method not allowed' });
         }
@@ -629,13 +638,13 @@ function createGatewayHandler(settings) {
             return sendJson(res, 200, { ok: true, repo: `${owner}/${repo}`, repo_path: repoPath, ...store.getRepoPrompt(owner, repo) });
           }
           if (method === 'DELETE') {
-            return sendJson(res, 200, { ok: true, repo: `${owner}/${repo}`, deleted_override: store.deleteRepoPrompt(owner, repo) });
+            return sendJson(res, 200, { ok: true, repo: `${owner}/${repo}`, deleted_override: await store.deleteRepoPromptAsync(owner, repo) });
           }
           if (method === 'PUT') {
             const body = await readContentBody(req);
             if (!body.ok) return sendJson(res, body.status, { ok: false, detail: body.error });
             if (!body.content.trim()) return sendJson(res, 400, { ok: false, detail: 'prompt content cannot be empty' });
-            return sendJson(res, 200, { ok: true, repo: `${owner}/${repo}`, repo_path: repoPath, ...store.setRepoPrompt(owner, repo, body.content) });
+            return sendJson(res, 200, { ok: true, repo: `${owner}/${repo}`, repo_path: repoPath, ...(await store.setRepoPromptAsync(owner, repo, body.content)) });
           }
           return sendJson(res, 405, { ok: false, detail: 'method not allowed' });
         }
@@ -650,7 +659,7 @@ function createGatewayHandler(settings) {
         if (method === 'PUT') {
           const body = await readContentBody(req);
           if (!body.ok) return sendJson(res, body.status, { ok: false, detail: body.error });
-          return sendJson(res, 200, { ok: true, repo: `${owner}/${repo}`, repo_path: repoPath, ...store.setTodo(owner, repo, body.content) });
+          return sendJson(res, 200, { ok: true, repo: `${owner}/${repo}`, repo_path: repoPath, ...(await store.setTodoAsync(owner, repo, body.content)) });
         }
         return sendJson(res, 405, { ok: false, detail: 'method not allowed' });
       };
@@ -724,7 +733,7 @@ function createGatewayHandler(settings) {
           (settings.gitOwner || !Object.prototype.hasOwnProperty.call(settings.repoAliases, firstSeg));
 
         if (segs.length === 1 && method === 'GET' && isHtmlRequest) {
-          return sendText(res, 200, renderAdminHtml(), 'text/html; charset=utf-8', ADMIN_SECURITY_HEADERS);
+          return sendAdminHtml(res);
         }
         // Namespace root doubles as the service descriptor for programmatic clients,
         // mirroring '/' so that /<GIT_OWNER> is a usable entry point on its own.
