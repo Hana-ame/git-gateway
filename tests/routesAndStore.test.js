@@ -579,3 +579,95 @@ test('v13-lock-ci-ttl-cache: getPrCiStatus caches responses for 15s and bypasses
     await closeServer(mockGh);
   }
 });
+
+test('v340-f14-async-lock: concurrent async writes serialize without blocking event loop and preserve all updates', async () => {
+  const { ContentStore } = require('../src/store');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'git-gw-async-lock-'));
+  try {
+    const s1 = new ContentStore(tmpDir);
+    const s2 = new ContentStore(tmpDir);
+    const lockPath = path.join(tmpDir, '.content.lock');
+    const fd = fs.openSync(lockPath, 'wx');
+    fs.writeFileSync(fd, `${process.pid}:${Date.now()}:holder\n`, 'utf-8');
+    let timerFiredWhileWaiting = false;
+    setTimeout(() => { timerFiredWhileWaiting = true; }, 10);
+    setTimeout(() => {
+      try { fs.closeSync(fd); } catch {}
+      try { fs.unlinkSync(lockPath); } catch {}
+    }, 35);
+
+    await Promise.all([
+      s1.setGlobalPromptAsync('async-global-v1'),
+      s2.setRepoPromptAsync('alice', 'repo-1', 'async-repo-1'),
+      s1.setTodoAsync('alice', 'repo-2', '- async todo'),
+    ]);
+
+    assert.equal(timerFiredWhileWaiting, true, 'event loop must stay responsive while awaiting .content.lock');
+    const verifier = new ContentStore(tmpDir);
+    assert.equal(verifier.getGlobalPrompt().content, 'async-global-v1');
+    assert.equal(verifier.getRepoPrompt('alice', 'repo-1').content, 'async-repo-1');
+    assert.equal(verifier.getTodo('alice', 'repo-2').content, '- async todo');
+    assert.equal(fs.existsSync(lockPath), false, 'lock file must be cleaned up');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('v340-f14-inode-guard: release never deletes a newer holder lock and dead-PID stale lock is atomically reclaimed', async () => {
+  const { ContentStore } = require('../src/store');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'git-gw-lock-inode-'));
+  try {
+    const store = new ContentStore(tmpDir);
+    const lockPath = path.join(tmpDir, '.content.lock');
+
+    // Dead PID lock older than 500ms is reclaimed atomically without waiting 15s
+    fs.writeFileSync(lockPath, '999999:1000:deadtoken\n', 'utf-8');
+    const past = new Date(Date.now() - 2000);
+    fs.utimesSync(lockPath, past, past);
+    const res = await store.setRepoPromptAsync('alice', 'demo', 'reclaimed-dead-pid');
+    assert.equal(res.content, 'reclaimed-dead-pid');
+    assert.equal(fs.existsSync(lockPath), false);
+
+    // _releaseFileLock with mismatched inode must NOT delete a newer lock file
+    const fdNew = fs.openSync(lockPath, 'wx');
+    fs.writeFileSync(fdNew, `${process.pid}:${Date.now()}:new\n`, 'utf-8');
+    const newIno = fs.fstatSync(fdNew).ino;
+    store._releaseFileLock(lockPath, -1, newIno + 99999);
+    assert.equal(fs.existsSync(lockPath), true, 'mismatched inode must not unlink newer lock');
+    store._releaseFileLock(lockPath, fdNew, newIno);
+    assert.equal(fs.existsSync(lockPath), false, 'matching inode must unlink own lock');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('v340-admin-csp-nonce: Admin UI emits per-request cryptographic CSP nonce and no unsafe-inline in script-src', async () => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'git-gw-csp-'));
+  const settings = new Settings({
+    GITHUB_TOKEN: 'ghp_test',
+    GITGW_ADMIN_TOKEN: 'admin-secret-nonce-12345',
+    GITGW_CONTENT_DIR: dataDir,
+    GITGW_ALLOWED_REPOS: 'alice/demo',
+  });
+  const server = createGatewayServer(settings);
+  const url = await listenServer(server);
+  try {
+    const r1 = await fetch(`${url}/admin/`, { headers: { Accept: 'text/html' } });
+    const r2 = await fetch(`${url}/admin/`, { headers: { Accept: 'text/html' } });
+    assert.equal(r1.status, 200);
+    assert.equal(r2.status, 200);
+    const csp1 = r1.headers.get('content-security-policy') || '';
+    const csp2 = r2.headers.get('content-security-policy') || '';
+    const m1 = csp1.match(/script-src 'self' 'nonce-([^']+)'/);
+    const m2 = csp2.match(/script-src 'self' 'nonce-([^']+)'/);
+    assert.ok(m1 && m1[1].length >= 16, `expected script-src nonce in CSP, got: ${csp1}`);
+    assert.ok(m2 && m2[1].length >= 16, `expected script-src nonce in second CSP, got: ${csp2}`);
+    assert.notEqual(m1[1], m2[1], 'CSP nonce must be freshly generated per request');
+    assert.equal(/script-src[^;]*'unsafe-inline'/.test(csp1), false, 'script-src must not allow unsafe-inline');
+    const html1 = await r1.text();
+    assert.ok(html1.includes(`<script nonce="${m1[1]}">`), 'HTML script tag must carry matching CSP nonce');
+  } finally {
+    await closeServer(server);
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
