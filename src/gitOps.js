@@ -656,8 +656,8 @@ class GitPatchEngine {
         if (existingTargetSha && !appliedOnExisting) {
           commitMsg += 'Patch-mode: cumulative-snapshot\n';
         }
-        const authorName = `${nickname} (agent)`;
-        const authorEmail = `${nickname}@agents.local`;
+        const authorName = `${validNick} (agent)`;
+        const authorEmail = `${validNick}@agents.local`;
 
         const commitRes = await this._runGit(['commit-tree', newTree, '-p', parentSha, '-m', commitMsg], {
           cwd: workdir,

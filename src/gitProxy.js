@@ -7,7 +7,7 @@ const { isValidRepoSegment } = require('./config');
 
 const HOP_BY_HOP = new Set([
   'connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization',
-  'te', 'trailers', 'transfer-encoding', 'upgrade', 'host', 'content-length', 'authorization',
+  'te', 'trailers', 'transfer-encoding', 'upgrade', 'host', 'content-length', 'authorization', 'cookie', 'set-cookie',
 ]);
 
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);

@@ -938,3 +938,76 @@ test('P1/P2 fixes: X-Real-IP gated by GITGW_TRUST_X_REAL_IP, gitOwner namespace 
 });
 
 
+
+test('Audit fixes: gitProxy strips Cookie, patchAuthGuard isolated from adminGuard, and base64 keys with ":" separator parse cleanly', async () => {
+  const { parsePatchKeysText, parseInlinePatchKeys } = require('../src/patchAuth');
+  const { createGatewayHandler } = require('../src/app');
+
+  // 1. Base64 key containing '=' with ':' separator
+  const textParsed = parsePatchKeysText('bob:YWJjMTIz== owner/repo1\nalice=sk_eq==\n');
+  assert.equal(textParsed.length, 2);
+  assert.equal(textParsed[0].nickname, 'bob');
+  assert.equal(textParsed[0].key, 'YWJjMTIz==');
+  assert.deepEqual(textParsed[0].repos, ['owner/repo1']);
+  assert.equal(textParsed[1].nickname, 'alice');
+  assert.equal(textParsed[1].key, 'sk_eq==');
+
+  const inlineParsed = parseInlinePatchKeys('bob:YWJjMTIz==,alice=sk_eq==');
+  assert.equal(inlineParsed.length, 2);
+  assert.equal(inlineParsed[0].nickname, 'bob');
+  assert.equal(inlineParsed[0].key, 'YWJjMTIz==');
+
+  // 2. gitProxy strips Cookie header & patchAuthGuard is isolated from adminGuard
+  let upstreamSeenCookie = null;
+  const mockUpstream = http.createServer((req, res) => {
+    upstreamSeenCookie = req.headers.cookie || null;
+    res.writeHead(200, { 'Content-Type': 'application/x-git-upload-pack-advertisement' });
+    res.end('001e# service=git-upload-pack\n0000');
+  });
+  let gw = null;
+  try {
+    const upstreamUrl = await listenServer(mockUpstream);
+    const settings = new Settings({
+      adminToken: 'audit_admin_secret_123456',
+      patchKeys: 'bob:YWJjMTIz==',
+      githubWebBase: upstreamUrl,
+      githubApiBase: upstreamUrl,
+      useGhCli: false,
+      inlineRules: ['owner/repo1'],
+    });
+    gw = http.createServer(createGatewayHandler(settings));
+    const gwUrl = await listenServer(gw);
+
+    const proxyRes = await fetch(`${gwUrl}/owner/repo1.git/info/refs?service=git-upload-pack`, {
+      headers: { Cookie: 'atlas_session=super_secret_token' },
+    });
+    assert.equal(proxyRes.status, 200);
+    await proxyRes.text();
+    assert.equal(upstreamSeenCookie, null, 'gitProxy must never forward Cookie header upstream');
+
+    // 3. Valid patch key must NOT reset adminGuard lockout counter
+    for (let i = 0; i < 3; i++) {
+      const r = await fetch(`${gwUrl}/admin/prompt`, {
+        headers: { 'X-Admin-Token': `wrong-admin-${i}` },
+      });
+      assert.equal(r.status, 401);
+      await r.text();
+    }
+    const patchRes = await fetch(`${gwUrl}/owner/repo1/patches`, {
+      method: 'POST',
+      headers: { 'X-Patch-Key': 'YWJjMTIz==', 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    assert.equal(patchRes.status, 400);
+    await patchRes.text();
+
+    const lockedRes = await fetch(`${gwUrl}/admin/prompt`, {
+      headers: { 'X-Admin-Token': 'wrong-admin-4' },
+    });
+    assert.equal(lockedRes.status, 429, 'Valid patch key auth must not reset admin lockout counter');
+    await lockedRes.text();
+  } finally {
+    if (gw) await closeServer(gw);
+    await closeServer(mockUpstream);
+  }
+});
