@@ -307,6 +307,7 @@ function formatLogsAsText(data) {
 
 function createGatewayHandler(settings) {
   const adminGuard = createAdminAuthGuard();
+  const patchAuthGuard = createAdminAuthGuard();
   const store = new ContentStore(settings.contentDir);
   const gh = new GitHubClient(settings);
   const gitEngine = new GitPatchEngine(settings);
@@ -319,7 +320,7 @@ function createGatewayHandler(settings) {
       const ip = getClientIp(req, settings);
       const patchAuthEnabled = settings.patchAuthInfo().enabled;
       if (patchAuthEnabled) {
-        const lock = adminGuard.checkLocked(ip);
+        const lock = patchAuthGuard.checkLocked(ip);
         if (lock.locked) {
           return sendJson(res, 429, {
             ok: false,
@@ -333,7 +334,7 @@ function createGatewayHandler(settings) {
       patchAuth = settings.authenticatePatch(req, owner, repo);
       if (!patchAuth.ok) {
         if (patchAuth.status === 401) {
-          const fail = adminGuard.recordFailure(ip);
+          const fail = patchAuthGuard.recordFailure(ip);
           if (fail.locked) {
             return sendJson(res, 429, {
               ok: false,
@@ -353,7 +354,7 @@ function createGatewayHandler(settings) {
         });
       }
       if (patchAuthEnabled && patchAuth.mode !== 'open') {
-        adminGuard.recordSuccess(ip);
+        patchAuthGuard.recordSuccess(ip);
       }
     }
 

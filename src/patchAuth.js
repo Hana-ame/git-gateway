@@ -116,6 +116,14 @@ function parsePatchKeysJson(text) {
  *   alice=sk_aaa owner/repo1,owner/repo2
  *   bob:sk_bbb owner/repo1 # trailing comment
  */
+function findKeySeparator(str) {
+  const eqIdx = str.indexOf('=');
+  const colonIdx = str.indexOf(':');
+  if (eqIdx < 0) return colonIdx;
+  if (colonIdx < 0) return eqIdx;
+  return Math.min(eqIdx, colonIdx);
+}
+
 function parsePatchKeysText(text) {
   const out = [];
   for (const rawLine of String(text || '').split(/\r?\n/)) {
@@ -124,7 +132,7 @@ function parsePatchKeysText(text) {
     const firstSpace = line.search(/\s+/);
     const pair = firstSpace >= 0 ? line.slice(0, firstSpace) : line;
     const rest = firstSpace >= 0 ? line.slice(firstSpace).trim() : '';
-    const sepIdx = pair.indexOf('=') >= 0 ? pair.indexOf('=') : pair.indexOf(':');
+    const sepIdx = findKeySeparator(pair);
     if (sepIdx <= 0) continue;
     const nick = pair.slice(0, sepIdx).trim();
     const key = pair.slice(sepIdx + 1).trim();
@@ -165,7 +173,7 @@ function parseInlinePatchKeys(raw) {
   for (const part of trimmed.split(',')) {
     const item = part.trim();
     if (!item) continue;
-    const sepIdx = item.indexOf('=') >= 0 ? item.indexOf('=') : item.indexOf(':');
+    const sepIdx = findKeySeparator(item);
     if (sepIdx <= 0) {
       throw new Error(`invalid inline PATCH_KEYS entry (missing '=' or ':'): '${item}'`);
     }
