@@ -85,6 +85,14 @@ jobs:
       - name: Run node:test suite
         run: npm test
 
+      # 只筛审计那一条，确认它真的被执行到且通过 —— npm test 的 TAP 输出太吵，
+      # 全量绿并不保证这条没被误删或改成 skip。
+      - name: Audit lock tests (Cookie strip, guard isolation, Base64 key parsing)
+        run: |
+          set -o pipefail
+          node --test --test-name-pattern="Audit fixes" tests/authAndSecurity.test.js | tee /tmp/ggw-audit.tap
+          grep -q "ok .*Audit fixes" /tmp/ggw-audit.tap
+
       - name: /health boots and reports content_store
         run: |
           set -euo pipefail
