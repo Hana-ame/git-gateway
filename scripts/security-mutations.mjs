@@ -163,7 +163,11 @@ function runTests() {
 function applyMutant(m) {
   const abs = path.join(ROOT, m.file);
   if (!SNAPSHOTS.has(abs)) SNAPSHOTS.set(abs, readFileSync(abs, 'utf-8'));
-  const original = SNAPSHOTS.get(abs);
+  const raw = SNAPSHOTS.get(abs);
+  // Windows checkout 是 CRLF，而变异体里的 find 片段写的是 LF。不归一化的话
+  // includes() 永远不命中，全部变异体都会被"跳过"伪装成通过。
+  const eol = raw.includes('\r\n') ? '\r\n' : '\n';
+  const original = raw.replace(/\r\n/g, '\n');
   if (!original.includes(m.find)) {
     return { applied: false, reason: 'find 片段未命中（代码已变，需重新校准变异体）' };
   }
@@ -171,7 +175,7 @@ function applyMutant(m) {
   if (mutated === original) {
     return { applied: false, reason: 'replace 未产生变化' };
   }
-  writeFileSync(abs, mutated, 'utf-8');
+  writeFileSync(abs, eol === '\n' ? mutated : mutated.replace(/\n/g, eol), 'utf-8');
   return { applied: true };
 }
 
