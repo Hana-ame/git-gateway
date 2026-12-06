@@ -62,6 +62,19 @@ function parseIpv6ToBigInt(raw) {
   return val;
 }
 
+// 私网/保留前缀表，用 [网络地址, 前缀长度] 表达。
+// 这些边界天生不齐（/7、/10、/8），也都不与 /64 对齐 —— ULA 横跨 512 个 /64、
+// link-local 横跨 64 个，所以不能统一按 /64 归类，必须带长度比较。
+const V6_BLOCKS = [
+  ['fc00::', 7], // ULA
+  ['fe80::', 10], // link-local
+  ['ff00::', 8], // multicast
+].map(([cidr, len]) => [parseIpv6ToBigInt(cidr), BigInt(len)]);
+
+function v6InReservedBlocks(v6) {
+  return V6_BLOCKS.some(([net, len]) => v6 >> (128n - len) === net >> (128n - len));
+}
+
 function isPrivateOrMetadataHost(hostname) {
   const host = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
   if (!host) return true;
@@ -103,10 +116,11 @@ function isPrivateOrMetadataHost(hostname) {
     if ((v6 >> 112n) === 0x2002n) {
       return isPrivateOrMetadataHost(bigIntToIpv4((v6 >> 80n) & 0xffffffffn));
     }
-    const top16 = Number(v6 >> 112n);
-    if ((top16 & 0xfe00) === 0xfc00) return true; // fc00::/7 ULA
-    if ((top16 & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
-    if ((top16 & 0xff00) === 0xff00) return true; // ff00::/8 multicast
+    if (v6InReservedBlocks(v6)) return true;
+    // ::/64 整个落在 IANA 保留段（loopback、未分配、IPv4-compatible/mapped/translated、
+    // discard-only），没有一条全球可路由。上面已按语义拆过的内嵌形式不会走到这里，
+    // 剩下来的都是识别不了的写法（如 IPv4-translated ::ffff:0:0:0/96），一律 fail-closed。
+    if (v6 >> 64n === 0n) return true;
     return false;
   }
   return false;

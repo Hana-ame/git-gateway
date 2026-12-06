@@ -13,7 +13,7 @@ const { safeTokenEqual } = require('./patchAuth');
 const { renderAgentLanding, renderTodoPage } = require('./promptRenderer');
 const { renderAdminHtml } = require('./adminUi');
 
-const VERSION = '3.4.1-node';
+const VERSION = '3.4.2-node';
 const PR_CI_RE = /^prs\/(\d+)\/ci$/;
 const PR_LOGS_RE = /^prs\/(\d+)\/logs$/;
 const JOB_LOGS_RE = /^actions\/jobs\/(\d+)\/logs$/;

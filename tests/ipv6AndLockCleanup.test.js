@@ -6,7 +6,8 @@
 //   a) isPrivateOrMetadataHost 对 ::ffff: 前缀只做 net.isIP(mapped) === 4 判断，
 //      但 Node 的 new URL('https://[::ffff:127.0.0.1]/').hostname 会把点分十进制
 //      规范化成十六进制 [::ffff:7f00:1]，net.isIP('7f00:1') 返回 0，于是回环/NAT64/
-//      6to4 全部被判成"公网"。现改为 128-bit 解析。
+//      6to4 全部被判成"公网"。现改为 128-bit 解析：内嵌形式按语义拆回 IPv4 再判，
+//      其余用带长度前缀表（/7、/10、/8）匹配，最后以 ::/64 兜底 fail-closed。
 //   b) _tryAcquireLockOnce 在 openSync('wx') 成功后直接 writeFileSync，磁盘满时
 //      异常会泄漏 fd 并留下空 .content.lock，要等 15s 过期回收。
 //
@@ -36,6 +37,10 @@ test('AUDIT-LOCK-8a: IPv4-mapped / NAT64 / 6to4 / IPv4-compatible 都不得被�
     '::',
     '::1',
     '::127.0.0.1',
+    // IPv4-translated（RFC 6052 ::ffff:0:0:0/96）：旧实现只认 ::ffff:0:0/96，
+    // 这一类掉进空白区被判成公网，现在由 ::/64 兜底一律拦
+    '::ffff:0:127.0.0.1',
+    '::ffff:0:a9fe:a9fe',
     // NAT64 well-known prefix
     '64:ff9b::7f00:1',
     '64:ff9b::a9fe:a9fe',
