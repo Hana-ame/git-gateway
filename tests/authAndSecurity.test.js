@@ -809,9 +809,9 @@ test('P1/P2 fixes: X-Real-IP gated by GITGW_TRUST_X_REAL_IP, gitOwner namespace 
   const { renderAdminHtml } = require('../src/adminUi');
 
   // 1) VERSION & adminUi /fn/manage link
-  assert.equal(VERSION, '3.4.4-node');
   // 防漂移：/health 上报的版本必须与 package.json 一致（历史上 v3.0.1/v3.1.0/v3.1.1
-  // 三次发布都忘了 bump，/health 一直报 3.0.0）。
+  // 三次发布都忘了 bump，/health 一直报 3.0.0）。这里不写死版本号 —— 写死就变成
+  // 每次发版都要改测试，反而把「版本对齐」降级成体力活。
   assert.equal(
     VERSION,
     `${require('../package.json').version}-node`,
