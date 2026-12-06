@@ -120,6 +120,18 @@ const TEST_TIMEOUT_MS = 300_000;
     replace: ``,
     guardTest: 'Per-contributor Patch Key Auth',
   },
+  {
+    id: 'ipv6-cidr-128bit',
+    security: 'IPv6 白名单按 128 位前缀匹配',
+    description:
+      '把前缀上限退回 32 位（修复前的行为）。IPv6 白名单于是永远不命中 —— ' +
+      '按 IPv6 部署时代理对端不再被信任，CF-Connecting-IP 与 XFF 整条被丢弃，' +
+      '管理口令的渐进锁定退化成「所有客户端共用一个桶」。',
+    file: 'src/app.js',
+    find: `    const bits = target.family === 4 ? 32 : 128;`,
+    replace: `    const bits = 32;`,
+    guardTest: 'AUDIT-LOCK-9d',
+  },
 ];
 const RESULTS = [];
 /** 已修改文件的原始内容，用于任何情况下还原。 */

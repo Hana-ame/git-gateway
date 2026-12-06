@@ -612,4 +612,6 @@ module.exports = {
   tailLines,
   isAllowedLogRedirectUrl,
   isPrivateOrMetadataHost,
+  // 供 app.js 的可信代理 CIDR 匹配复用同一份 IPv6 展开逻辑
+  parseIpv6ToBigInt,
 };

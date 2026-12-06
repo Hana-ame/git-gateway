@@ -83,3 +83,39 @@ test('AUDIT-LOCK-9c: XFF / X-Real-IP 回退分支同样拒绝非法字面量', (
   assert.equal(getClientIp(req({ 'x-forwarded-for': '1.1.1.1, 2001:db8::1' }), trusted()), '2001:db8::1');
   assert.equal(getClientIp(req({ 'x-real-ip': '198.51.100.4' }), trusted({ trustXRealIp: true })), '198.51.100.4');
 });
+
+test('AUDIT-LOCK-9d: trustedProxies 支持 IPv6 CIDR，按 128 位前缀而非 32 位截断', () => {
+  // /64 是容器与主机最常见的一档。旧的 `prefix > 32 → continue` 让 IPv6 白名单永远不命中，
+  // 一旦按 IPv6 部署，代理对端就不再被信任，转发头整条被丢弃。
+  const withV6 = (list) => trusted({ trustedProxies: list });
+  assert.equal(
+    getClientIp(req({ 'x-forwarded-for': '1.1.1.1, 203.0.113.7' }, '2001:db8:1:2::5'), withV6(['2001:db8:1:2::/64'])),
+    '203.0.113.7',
+    'peer inside the allowlisted /64 must be trusted'
+  );
+  assert.equal(
+    getClientIp(req({ 'x-forwarded-for': '1.1.1.1, 203.0.113.7' }, '2001:db8:1:3::5'), withV6(['2001:db8:1:2::/64'])),
+    '2001:db8:1:3::5',
+    'peer outside the allowlisted /64 must fall back to the socket IP'
+  );
+  // 压缩与非压缩写法等价；非 8 对齐前缀（ULA /7）同样生效
+  assert.equal(
+    getClientIp(req({ 'x-forwarded-for': '1.1.1.1, 203.0.113.7' }, '2001:0db8:0000:0000:0000:0000:0000:0005'), withV6(['2001:db8::/32'])),
+    '203.0.113.7'
+  );
+  assert.equal(getClientIp(req({ 'x-forwarded-for': '1.1.1.1, 203.0.113.7' }, 'fd12:3456::1'), withV6(['fc00::/7'])), '203.0.113.7');
+  assert.equal(getClientIp(req({ 'x-forwarded-for': '1.1.1.1, 203.0.113.7' }, 'fec0::1'), withV6(['fc00::/7'])), 'fec0::1');
+  // 地址族不相通：任何一侧的「全零前缀」都不能跨族放行
+  assert.equal(getClientIp(req({ 'x-forwarded-for': '1.1.1.1, 203.0.113.7' }, '2001:db8::1'), withV6(['0.0.0.0/0'])), '2001:db8::1');
+  assert.equal(getClientIp(req({ 'x-forwarded-for': '1.1.1.1, 203.0.113.7' }, '10.0.0.5'), withV6(['::/0'])), '10.0.0.5');
+  // 跨族前缀与越界前缀按非法配置丢弃
+  assert.equal(getClientIp(req({ 'x-forwarded-for': '1.1.1.1, 203.0.113.7' }, '10.0.0.5'), withV6(['10.0.0.0/64'])), '10.0.0.5');
+  assert.equal(getClientIp(req({ 'x-forwarded-for': '1.1.1.1, 203.0.113.7' }, '2001:db8::1'), withV6(['2001:db8::/129'])), '2001:db8::1');
+  // IPv4-mapped 的十六进制形态必须折叠回 IPv4
+  assert.equal(
+    getClientIp(req({ 'x-forwarded-for': '1.1.1.1, 203.0.113.7' }, '::ffff:ac12:5'), withV6(['172.16.0.0/12'])),
+    '203.0.113.7'
+  );
+  // 这不是「环回隐式可信」：白名单里没有的环回仍然不放水
+  assert.equal(getClientIp(req({ 'x-forwarded-for': '1.1.1.1, 203.0.113.7' }, '::1'), withV6(['fd00::/8'])), '::1');
+});
