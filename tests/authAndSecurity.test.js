@@ -809,7 +809,7 @@ test('P1/P2 fixes: X-Real-IP gated by GITGW_TRUST_X_REAL_IP, gitOwner namespace 
   const { renderAdminHtml } = require('../src/adminUi');
 
   // 1) VERSION & adminUi /fn/manage link
-  assert.equal(VERSION, '3.4.3-node');
+  assert.equal(VERSION, '3.4.4-node');
   // 防漂移：/health 上报的版本必须与 package.json 一致（历史上 v3.0.1/v3.1.0/v3.1.1
   // 三次发布都忘了 bump，/health 一直报 3.0.0）。
   assert.equal(

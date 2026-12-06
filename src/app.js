@@ -14,7 +14,7 @@ const { safeTokenEqual } = require('./patchAuth');
 const { renderAgentLanding, renderTodoPage } = require('./promptRenderer');
 const { renderAdminHtml } = require('./adminUi');
 
-const VERSION = '3.4.3-node';
+const VERSION = '3.4.4-node';
 const PR_CI_RE = /^prs\/(\d+)\/ci$/;
 const PR_LOGS_RE = /^prs\/(\d+)\/logs$/;
 const JOB_LOGS_RE = /^actions\/jobs\/(\d+)\/logs$/;
@@ -233,10 +233,12 @@ function getClientIp(req, settingsOrTrust) {
     // 唯一权威来源：nginx 用 `$remote_addr` 覆写的单值头（Cloudflare 的标准头名）。
     const fromCfHeader = parseIpLiteral(req.headers['cf-connecting-ip']);
     if (fromCfHeader) return fromCfHeader;
-    // 兼容尚未升级的 nginx。
+    // 兼容尚未升级的 nginx。两条回退分支同样过 parseIpLiteral：X-Real-IP 与 XFF
+    // 都是攻击者可达的字符串，直接拿去做锁定 key 会让 "garbage" 各自占一个桶，
+    // 轮换垃圾值即可绕开管理员口令的渐进锁定。解析失败则落回 socketIp。
     if (trustXRealIp) {
-      const realIp = String(req.headers['x-real-ip'] || '').trim();
-      if (realIp) return normalizeIp(realIp);
+      const fromRealIp = parseIpLiteral(req.headers['x-real-ip']);
+      if (fromRealIp) return fromRealIp;
     }
     const parts = String(req.headers['x-forwarded-for'] || '')
       .split(',')
@@ -244,7 +246,8 @@ function getClientIp(req, settingsOrTrust) {
       .filter(Boolean);
     if (parts.length > 0) {
       const idx = Math.max(0, parts.length - hops);
-      return normalizeIp(parts[idx]);
+      const hop = parseIpLiteral(parts[idx]);
+      if (hop) return hop;
     }
   }
   return socketIp;

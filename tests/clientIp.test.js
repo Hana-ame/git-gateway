@@ -64,3 +64,22 @@ test('AUDIT-LOCK-9b: CF-Connecting-IP 优先于 XFF / X-Real-IP，且只接受�
   // IPv4-mapped 与裸 IPv4 共用同一个桶
   assert.equal(getClientIp(req({ 'cf-connecting-ip': '::ffff:203.0.113.9' }), trusted()), '203.0.113.9');
 });
+
+test('AUDIT-LOCK-9c: XFF / X-Real-IP 回退分支同样拒绝非法字面量', () => {
+  // 垃圾值不能各自成为一个锁定桶 —— 否则轮换垃圾值就能绕开管理员口令的渐进锁定
+  for (const bad of ['garbage', '203.0.113.9:443', 'evil.example.com']) {
+    assert.equal(
+      getClientIp(req({ 'x-forwarded-for': bad }), trusted()),
+      '127.0.0.1',
+      `non-IP XFF hop must not become a lock key: ${JSON.stringify(bad)}`
+    );
+    assert.equal(
+      getClientIp(req({ 'x-real-ip': bad }), trusted({ trustXRealIp: true })),
+      '127.0.0.1',
+      `non-IP X-Real-IP must not become a lock key: ${JSON.stringify(bad)}`
+    );
+  }
+  // 合法值照常采信，IPv6 也一样
+  assert.equal(getClientIp(req({ 'x-forwarded-for': '1.1.1.1, 2001:db8::1' }), trusted()), '2001:db8::1');
+  assert.equal(getClientIp(req({ 'x-real-ip': '198.51.100.4' }), trusted({ trustXRealIp: true })), '198.51.100.4');
+});
