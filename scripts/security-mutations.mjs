@@ -127,10 +127,23 @@ const TEST_TIMEOUT_MS = 300_000;
       '把前缀上限退回 32 位（修复前的行为）。IPv6 白名单于是永远不命中 —— ' +
       '按 IPv6 部署时代理对端不再被信任，CF-Connecting-IP 与 XFF 整条被丢弃，' +
       '管理口令的渐进锁定退化成「所有客户端共用一个桶」。',
-    file: 'src/app.js',
-    find: `    const bits = target.family === 4 ? 32 : 128;`,
-    replace: `    const bits = 32;`,
+    // v3.4.6 起判定逻辑抽到 src/trustedIp.js 的 parseTrustedRule（校验与匹配同源），
+    // find 目标文件随之改；前缀上限仍在同一行。
+    file: 'src/trustedIp.js',
+    find: `  const bits = addr.family === 4 ? 32 : 128;`,
+    replace: `  const bits = 32;`,
     guardTest: 'AUDIT-LOCK-9d',
+  },
+  {
+    id: 'whitelist-audit-silenced',
+    security: '白名单写错在启动时点名',
+    description:
+      '让非法条目仍然被识别、但不再产生任何警告 —— 运行期静默的老问题原样回来：' +
+      '写明明白白的 localhost / 10.0.0.0/64，启动日志里一个字都没有。',
+    file: 'src/config.js',
+    find: `    for (const bad of audit.invalid) {`,
+    replace: `    for (const bad of []) {`,
+    guardTest: 'AUDIT-LOCK-9f',
   },
 ];
 const RESULTS = [];
