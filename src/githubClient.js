@@ -63,12 +63,13 @@ function parseIpv6ToBigInt(raw) {
 }
 
 // 私网/保留前缀表，用 [网络地址, 前缀长度] 表达。
-// 这些边界天生不齐（/7、/10、/8），也都不与 /64 对齐 —— ULA 横跨 512 个 /64、
+// 这些边界天生不齐（/7、/10、/8、/48），也都不与 /64 对齐 —— ULA 横跨 512 个 /64、
 // link-local 横跨 64 个，所以不能统一按 /64 归类，必须带长度比较。
 const V6_BLOCKS = [
   ['fc00::', 7], // ULA
   ['fe80::', 10], // link-local
   ['ff00::', 8], // multicast
+  ['64:ff9b:1::', 48], // NAT64 local-use (RFC 8215)，只在站点内可路由
 ].map(([cidr, len]) => [parseIpv6ToBigInt(cidr), BigInt(len)]);
 
 function v6InReservedBlocks(v6) {

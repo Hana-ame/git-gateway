@@ -44,6 +44,9 @@ test('AUDIT-LOCK-8a: IPv4-mapped / NAT64 / 6to4 / IPv4-compatible 都不得被�
     // NAT64 well-known prefix
     '64:ff9b::7f00:1',
     '64:ff9b::a9fe:a9fe',
+    // NAT64 local-use（RFC 8215 64:ff9b:1::/48）：只在站点内可路由，不是公网
+    '64:ff9b:1::7f00:1',
+    '64:ff9b:1::a9fe:a9fe',
     // 6to4 内嵌私网
     '2002:7f00:1::',
     '2002:a9fe:a9fe::',
