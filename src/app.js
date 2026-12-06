@@ -3,6 +3,7 @@
 
 const crypto = require('crypto');
 const http = require('http');
+const net = require('net');
 const { isValidRepoSegment } = require('./config');
 const { ContentStore } = require('./store');
 const { GitHubClient, GitHubAPIError } = require('./githubClient');
@@ -13,7 +14,7 @@ const { safeTokenEqual } = require('./patchAuth');
 const { renderAgentLanding, renderTodoPage } = require('./promptRenderer');
 const { renderAdminHtml } = require('./adminUi');
 
-const VERSION = '3.4.2-node';
+const VERSION = '3.4.3-node';
 const PR_CI_RE = /^prs\/(\d+)\/ci$/;
 const PR_LOGS_RE = /^prs\/(\d+)\/logs$/;
 const JOB_LOGS_RE = /^actions\/jobs\/(\d+)\/logs$/;
@@ -167,6 +168,20 @@ function normalizeIp(raw) {
   return s.startsWith('::ffff:') ? s.slice(7) : s;
 }
 
+/**
+ * 严格解析一个 IP 字面量。
+ * 头里的值来自网络：可能是域名、带端口、逗号拼接的多值，只接受 net.isIP 认可的裸地址；
+ * 非法值返回 null，调用方退回 socket IP。
+ */
+function parseIpLiteral(value) {
+  if (typeof value !== 'string') return null;
+  const raw = value.trim();
+  if (!raw || raw.length > 64) return null;
+  const bare = raw.startsWith('[') && raw.endsWith(']') ? raw.slice(1, -1) : raw;
+  if (net.isIP(bare) === 0) return null;
+  return normalizeIp(bare);
+}
+
 function ipv4ToUint32(ip) {
   const parts = ip.split('.');
   if (parts.length !== 4) return null;
@@ -182,7 +197,7 @@ function ipv4ToUint32(ip) {
 
 function ipMatchesTrusted(ip, rules) {
   if (!ip || ip === 'unknown') return false;
-  if (ip === '127.0.0.1' || ip === '::1' || ip.startsWith('127.')) return true;
+  // 环回不再隐式可信：本机进程与远端攻击者的能力相同，必须靠白名单显式授权。
   for (const rawRule of rules || []) {
     const rule = String(rawRule || '').trim();
     if (!rule) continue;
@@ -212,9 +227,13 @@ function getClientIp(req, settingsOrTrust) {
     : (trustProxy ? 1 : 0);
   const trustedProxies = typeof settingsOrTrust === 'object' && Array.isArray(settingsOrTrust?.trustedProxies)
     ? settingsOrTrust.trustedProxies
-    : ['127.0.0.1', '::1', '172.16.0.0/12', '10.0.0.0/8', '192.168.0.0/16'];
+    : ['172.16.0.0/12'];
 
   if (trustProxy && hops > 0 && ipMatchesTrusted(socketIp, trustedProxies)) {
+    // 唯一权威来源：nginx 用 `$remote_addr` 覆写的单值头（Cloudflare 的标准头名）。
+    const fromCfHeader = parseIpLiteral(req.headers['cf-connecting-ip']);
+    if (fromCfHeader) return fromCfHeader;
+    // 兼容尚未升级的 nginx。
     if (trustXRealIp) {
       const realIp = String(req.headers['x-real-ip'] || '').trim();
       if (realIp) return normalizeIp(realIp);
@@ -869,5 +888,6 @@ module.exports = {
   createGatewayServer,
   inferBaseUrl,
   isValidHostHeader,
+  getClientIp,
   VERSION,
 };

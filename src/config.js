@@ -304,7 +304,7 @@ class Settings {
     this.trustProxyHeaders = overrides.trustProxyHeaders ?? parseBoolEnv('GITGW_TRUST_PROXY', false);
     const defaultHops = this.trustProxyHeaders ? 1 : 0;
     this.trustProxyHops = overrides.trustProxyHops ?? parseIntEnv('GITGW_TRUST_PROXY_HOPS', defaultHops);
-    const rawTrustedProxies = overrides.trustedProxies ?? process.env.GITGW_TRUSTED_PROXIES ?? '127.0.0.1,::1,172.16.0.0/12,10.0.0.0/8,192.168.0.0/16';
+    const rawTrustedProxies = overrides.trustedProxies ?? process.env.GITGW_TRUSTED_PROXIES ?? '172.16.0.0/12';
     this.trustedProxies = Array.isArray(rawTrustedProxies)
       ? rawTrustedProxies
       : String(rawTrustedProxies).split(',').map((s) => s.trim()).filter(Boolean);
