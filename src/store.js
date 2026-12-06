@@ -252,13 +252,19 @@ class ContentStore {
 
   _tryAcquireLockOnce(lockPath) {
     const lockFd = fs.openSync(lockPath, 'wx');
-    const token = crypto.randomBytes(8).toString('hex');
-    fs.writeFileSync(lockFd, `${process.pid}:${Date.now()}:${token}\n`, 'utf-8');
-    let myIno = null;
     try {
-      myIno = fs.fstatSync(lockFd).ino;
-    } catch { /* ignore */ }
-    return { lockFd, myIno };
+      const token = crypto.randomBytes(8).toString('hex');
+      fs.writeFileSync(lockFd, `${process.pid}:${Date.now()}:${token}\n`, 'utf-8');
+      let myIno = null;
+      try {
+        myIno = fs.fstatSync(lockFd).ino;
+      } catch { /* ignore */ }
+      return { lockFd, myIno };
+    } catch (err) {
+      try { fs.closeSync(lockFd); } catch { /* ignore */ }
+      try { fs.unlinkSync(lockPath); } catch { /* ignore */ }
+      throw err;
+    }
   }
 
   _withFileLock(fn, { staleMs = 15_000, maxAttempts = 40 } = {}) {

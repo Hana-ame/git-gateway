@@ -93,6 +93,14 @@ jobs:
           node --test --test-name-pattern="Audit fixes" tests/authAndSecurity.test.js | tee /tmp/ggw-audit.tap
           grep -q "ok .*Audit fixes" /tmp/ggw-audit.tap
 
+      # IPv6 SSRF 判定（含十六进制 IPv4-mapped）与写锁失败时的 fd/空锁回收：
+      # 两条都只在"异常输入/异常现场"暴露，平时全量绿不代表还在。
+      - name: Audit lock tests (IPv6 SSRF forms & lock-file cleanup)
+        run: |
+          set -o pipefail
+          node --test tests/ipv6AndLockCleanup.test.js | tee /tmp/ggw-ipv6.tap
+          grep -qE "^# pass 2$" /tmp/ggw-ipv6.tap
+
       - name: /health boots and reports content_store
         run: |
           set -euo pipefail

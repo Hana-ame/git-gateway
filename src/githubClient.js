@@ -31,6 +31,37 @@ function tailLines(text, maxLines) {
   return `... (${omitted} earlier lines omitted; pass ?tail=0 for full log) ...\n` + lines.slice(-maxLines).join('\n');
 }
 
+function bigIntToIpv4(n) {
+  return `${(n >> 24n) & 0xffn}.${(n >> 16n) & 0xffn}.${(n >> 8n) & 0xffn}.${n & 0xffn}`;
+}
+
+function parseIpv6ToBigInt(raw) {
+  let work = String(raw || '').split('%')[0];
+  const lastColon = work.lastIndexOf(':');
+  if (lastColon !== -1 && work.slice(lastColon + 1).includes('.')) {
+    const parts = work.slice(lastColon + 1).split('.').map(Number);
+    if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return null;
+    const hi = ((parts[0] << 8) | parts[1]).toString(16);
+    const lo = ((parts[2] << 8) | parts[3]).toString(16);
+    work = `${work.slice(0, lastColon)}:${hi}:${lo}`;
+  }
+  const halves = work.split('::');
+  if (halves.length > 2) return null;
+  const left = halves[0] ? halves[0].split(':') : [];
+  const right = halves.length === 2 && halves[1] ? halves[1].split(':') : [];
+  const missing = 8 - (left.length + right.length);
+  if (halves.length === 1 && missing !== 0) return null;
+  if (halves.length === 2 && missing < 0) return null;
+  const groups = halves.length === 2 ? [...left, ...Array(missing).fill('0'), ...right] : left;
+  if (groups.length !== 8) return null;
+  let val = 0n;
+  for (const g of groups) {
+    if (!/^[0-9a-f]{1,4}$/i.test(g)) return null;
+    val = (val << 16n) | BigInt(parseInt(g, 16));
+  }
+  return val;
+}
+
 function isPrivateOrMetadataHost(hostname) {
   const host = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
   if (!host) return true;
@@ -57,13 +88,25 @@ function isPrivateOrMetadataHost(hostname) {
     return false;
   }
   if (ipVer === 6) {
-    if (host === '::' || host === '::1') return true;
-    if (host.startsWith('fc') || host.startsWith('fd')) return true; // ULA
-    if (host.startsWith('fe8') || host.startsWith('fe9') || host.startsWith('fea') || host.startsWith('feb')) return true; // link-local
-    if (host.startsWith('::ffff:')) {
-      const mapped = host.slice('::ffff:'.length);
-      if (net.isIP(mapped) === 4) return isPrivateOrMetadataHost(mapped);
+    const v6 = parseIpv6ToBigInt(host);
+    if (v6 === null) return true;
+    if (v6 === 0n || v6 === 1n) return true; // :: / ::1
+    // ::ffff:0:0/96 (IPv4-mapped, including hex-normalized ::ffff:7f00:1) & ::/96 (IPv4-compatible)
+    if ((v6 >> 32n) === 0xffffn || (v6 >> 32n) === 0n) {
+      return isPrivateOrMetadataHost(bigIntToIpv4(v6 & 0xffffffffn));
     }
+    // 64:ff9b::/96 (NAT64 well-known prefix)
+    if ((v6 >> 32n) === 0x0064ff9b0000000000000000n) {
+      return isPrivateOrMetadataHost(bigIntToIpv4(v6 & 0xffffffffn));
+    }
+    // 2002::/16 (6to4 embedding IPv4 in bits 16..47)
+    if ((v6 >> 112n) === 0x2002n) {
+      return isPrivateOrMetadataHost(bigIntToIpv4((v6 >> 80n) & 0xffffffffn));
+    }
+    const top16 = Number(v6 >> 112n);
+    if ((top16 & 0xfe00) === 0xfc00) return true; // fc00::/7 ULA
+    if ((top16 & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
+    if ((top16 & 0xff00) === 0xff00) return true; // ff00::/8 multicast
     return false;
   }
   return false;
