@@ -119,3 +119,52 @@ test('AUDIT-LOCK-9d: trustedProxies 支持 IPv6 CIDR，按 128 位前缀而非 3
   // 这不是「环回隐式可信」：白名单里没有的环回仍然不放水
   assert.equal(getClientIp(req({ 'x-forwarded-for': '1.1.1.1, 203.0.113.7' }, '::1'), withV6(['fd00::/8'])), '::1');
 });
+
+test('AUDIT-LOCK-9e: auditTrustedProxies 挑出非法条目与「信任所有对端」的条目', () => {
+  const { auditTrustedProxies } = require('../src/trustedIp');
+  const audit = auditTrustedProxies([
+    '172.16.0.0/12',
+    ' 2001:db8::/32 ',
+    '127.0.0.1',
+    'localhost', // 域名不是 IP 字面量
+    '10.0.0.0/64', // IPv4 写了 IPv6 的前缀长度
+    'fd00::/129', // 前缀越界
+    '1.2.3.256/24', // 非法八位组
+    '::ffff:1.2.3.4/128', // 折叠成 v4 后 /128 越界
+    '10.0.0.0/8x', // 前缀不是数字
+    '0.0.0.0/0',
+    '::/0',
+    '   ',
+  ]);
+  assert.deepEqual(audit.valid, ['172.16.0.0/12', '2001:db8::/32', '127.0.0.1', '0.0.0.0/0', '::/0']);
+  assert.deepEqual(audit.open, ['0.0.0.0/0', '::/0']);
+  assert.deepEqual(
+    audit.invalid.map((i) => i.rule),
+    ['localhost', '10.0.0.0/64', 'fd00::/129', '1.2.3.256/24', '::ffff:1.2.3.4/128', '10.0.0.0/8x']
+  );
+  // 原因要能直接照着改：说清是族不对、越界，还是写法有问题
+  assert.match(audit.invalid[0].reason, /不是 IP 字面量/);
+  assert.match(audit.invalid[1].reason, /IPv4.*\/32/s);
+  assert.match(audit.invalid[2].reason, /\/128/);
+  assert.match(audit.invalid[4].reason, /mapped|点分/);
+  assert.match(audit.invalid[5].reason, /前缀/);
+});
+
+test('AUDIT-LOCK-9f: 白名单写错在启动警告里点名，而不是运行期静默', () => {
+  const { Settings } = require('../src/config');
+  const base = { adminToken: 'strong-random-token-123456', useGhCli: false, trustProxyHeaders: true };
+  const broken = new Settings({ ...base, trustedProxies: ['localhost', '10.0.0.0/64'] });
+  const check = broken.validateStartup();
+  assert.equal(check.ok, true);
+  assert.match(check.warning, /「localhost」不会生效/);
+  assert.match(check.warning, /「10\.0\.0\.0\/64」不会生效/);
+  // 全部非法等价于白名单为空：必须额外提示「没有对端被授权」
+  assert.match(check.warning, /全部非法/);
+  assert.match(check.warning, /没有对端被授权/);
+  // 前缀 0 是另一种「写了但过头」：单独点出来
+  const wide = new Settings({ ...base, trustedProxies: ['0.0.0.0/0'] });
+  assert.match(wide.validateStartup().warning, /匹配所有对端/);
+  // 合法配置不产生噪音
+  const clean = new Settings({ ...base, trustedProxies: ['172.16.0.0/12', '2001:db8::/32'] });
+  assert.equal(clean.validateStartup().warning, null);
+});

@@ -7,6 +7,7 @@ const path = require('path');
 const posix = path.posix;
 const { execFileSync } = require('child_process');
 const { PatchKeyStore } = require('./patchAuth');
+const { auditTrustedProxies } = require('./trustedIp');
 
 // Strict validation for GitHub owner and repo path segments:
 // must start with alphanumeric, max 100 chars, only [A-Za-z0-9._-], never "." or "..".
@@ -387,19 +388,37 @@ class Settings {
   }
 
   validateStartup() {
+    const warnings = [];
     if (this.noAuth) {
-      return {
-        ok: true,
-        warning: 'WARN: [git-gateway] RUNNING IN EXPLICIT NO-AUTH MODE (CI/SELF-TEST ONLY)',
-      };
+      warnings.push('WARN: [git-gateway] RUNNING IN EXPLICIT NO-AUTH MODE (CI/SELF-TEST ONLY)');
+    } else {
+      const tok = String(this.adminToken || '').trim();
+      if (!tok || tok.toLowerCase().startsWith('change-me-') || tok.length < 16) {
+        throw new Error(
+          'GITGW_ADMIN_TOKEN must be non-empty, must not start with "change-me-", and must be at least 16 characters long (or set GITGW_NO_AUTH=true for CI/self-test only)'
+        );
+      }
     }
-    const tok = String(this.adminToken || '').trim();
-    if (!tok || tok.toLowerCase().startsWith('change-me-') || tok.length < 16) {
-      throw new Error(
-        'GITGW_ADMIN_TOKEN must be non-empty, must not start with "change-me-", and must be at least 16 characters long (or set GITGW_NO_AUTH=true for CI/self-test only)'
+    // 白名单写错在运行期是静默的：ipMatchesTrusted 直接跳过该条，对端一律按不可信处理，
+    // 转发头整条被丢弃。只有启动时说出来，「写了 nginx 地址却不生效」才不用靠翻日志排查。
+    const audit = auditTrustedProxies(this.trustedProxies);
+    for (const bad of audit.invalid) {
+      warnings.push(`WARN: [git-gateway] GITGW_TRUSTED_PROXIES 条目「${bad.rule}」不会生效：${bad.reason}`);
+    }
+    for (const wide of audit.open) {
+      warnings.push(
+        `WARN: [git-gateway] GITGW_TRUSTED_PROXIES 条目「${wide}」匹配所有对端：任何客户端都能伪造 ` +
+          'CF-Connecting-IP 自选锁定 key，管理员口令的渐进锁定同时失效。仅调试时这样配。'
       );
     }
-    return { ok: true, warning: null };
+    if (this.trustProxyHeaders && audit.valid.length === 0) {
+      warnings.push(
+        'WARN: [git-gateway] GITGW_TRUST_PROXY=true 但 GITGW_TRUSTED_PROXIES ' +
+          (audit.invalid.length > 0 ? `里 ${audit.invalid.length} 条条目全部非法（见上）` : '为空') +
+          '：没有对端被授权，所有客户端塌缩为代理 IP 这一个锁定 key。'
+      );
+    }
+    return { ok: true, warning: warnings.length > 0 ? warnings.join('\n') : null };
   }
 
   activeRules() {
