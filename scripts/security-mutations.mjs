@@ -108,15 +108,14 @@ const TEST_TIMEOUT_MS = 300_000;
     description:
       '删掉 nickname 与 Key 归属不一致时的 403 拦截，验证冒充他人分支必须被测试抓住',
     file: 'src/gate/index.js',
-    find: `      if (providedNick && providedNick.toLowerCase() !== patchAuth.nickname.toLowerCase()) {
-        return sendJson(res, 403, {
-          ok: false,
-          status: 'failed',
-          repo: \`\${owner}/\${repo}\`,
-          error: 'nickname mismatch',
-          detail: \`nickname '\${providedNick}' does not match key owner '\${patchAuth.nickname}'\`,
-        });
-      }`,
+    find: `    if (providedNick && providedNick.toLowerCase() !== patchAuth.nickname.toLowerCase()) {
+      return {
+        ok: false,
+        status: 403,
+        error: 'nickname mismatch',
+        detail: \`nickname '\${providedNick}' does not match key owner '\${patchAuth.nickname}'\`,
+      };
+    }`,
     replace: ``,
     guardTest: 'Per-contributor Patch Key Auth',
   },
@@ -141,8 +140,8 @@ const TEST_TIMEOUT_MS = 300_000;
       '让非法条目仍然被识别、但不再产生任何警告 —— 运行期静默的老问题原样回来：' +
       '写明明白白的 localhost / 10.0.0.0/64，启动日志里一个字都没有。',
     file: 'src/gate/config.js',
-    find: `    for (const bad of audit.invalid) {`,
-    replace: `    for (const bad of []) {`,
+    find: `  for (const bad of audit.invalid) {`,
+    replace: `  for (const bad of []) {`,
     guardTest: 'AUDIT-LOCK-9f',
   },
 ];
