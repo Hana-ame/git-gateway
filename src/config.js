@@ -6,8 +6,7 @@ const os = require('os');
 const path = require('path');
 const posix = path.posix;
 const { execFileSync } = require('child_process');
-const { PatchKeyStore } = require('./patchAuth');
-const { auditTrustedProxies } = require('./trustedIp');
+const { loadGitGateConfig, validateGitGateStartup } = require('./gate/config');
 
 // Strict validation for GitHub owner and repo path segments:
 // must start with alphanumeric, max 100 chars, only [A-Za-z0-9._-], never "." or "..".
@@ -300,16 +299,8 @@ class Settings {
   constructor(overrides = {}) {
     this.host = overrides.host ?? process.env.GITGW_HOST ?? '0.0.0.0';
     this.port = overrides.port ?? parseIntEnv('GITGW_PORT', 8000);
-    this.noAuth = overrides.noAuth !== undefined ? Boolean(overrides.noAuth) : parseStrictBoolEnv('GITGW_NO_AUTH', false);
+    Object.assign(this, loadGitGateConfig(overrides));
     this.publicBaseUrl = (overrides.publicBaseUrl ?? process.env.GITGW_PUBLIC_URL ?? '').replace(/\/+$/, '');
-    this.trustProxyHeaders = overrides.trustProxyHeaders ?? parseBoolEnv('GITGW_TRUST_PROXY', false);
-    const defaultHops = this.trustProxyHeaders ? 1 : 0;
-    this.trustProxyHops = overrides.trustProxyHops ?? parseIntEnv('GITGW_TRUST_PROXY_HOPS', defaultHops);
-    const rawTrustedProxies = overrides.trustedProxies ?? process.env.GITGW_TRUSTED_PROXIES ?? '172.16.0.0/12';
-    this.trustedProxies = Array.isArray(rawTrustedProxies)
-      ? rawTrustedProxies
-      : String(rawTrustedProxies).split(',').map((s) => s.trim()).filter(Boolean);
-    this.trustXRealIp = overrides.trustXRealIp ?? parseBoolEnv('GITGW_TRUST_X_REAL_IP', false);
 
     this.explicitGithubToken = overrides.githubToken !== undefined ? overrides.githubToken : null;
     this.githubToken = overrides.githubToken ?? process.env.GITGW_GH_TOKEN ?? '';
@@ -320,7 +311,6 @@ class Settings {
     this.githubWebBase = (overrides.githubWebBase ?? process.env.GITGW_GITHUB_WEB_BASE ?? 'https://github.com').replace(/\/+$/, '');
     this.githubApiBase = (overrides.githubApiBase ?? process.env.GITGW_GITHUB_API_BASE ?? 'https://api.github.com').replace(/\/+$/, '');
 
-    this.adminToken = overrides.adminToken ?? process.env.GITGW_ADMIN_TOKEN ?? '';
     const rawGitOwner = overrides.gitOwner !== undefined
       ? overrides.gitOwner
       : (process.env.GITGW_OWNER ?? '');
@@ -369,18 +359,6 @@ class Settings {
       inlineRules: this.inlineRules,
     });
 
-    this.patchApiKey = overrides.patchApiKey !== undefined ? overrides.patchApiKey : (process.env.GITGW_PATCH_API_KEY || '');
-    this.patchKeysFile = overrides.patchKeysFile !== undefined
-      ? (overrides.patchKeysFile ? path.resolve(overrides.patchKeysFile) : null)
-      : (process.env.GITGW_PATCH_KEYS_FILE ? path.resolve(process.env.GITGW_PATCH_KEYS_FILE) : null);
-    this.patchKeys = overrides.patchKeys !== undefined ? overrides.patchKeys : (process.env.GITGW_PATCH_KEYS || '');
-    this.patchAuthRequired = overrides.patchAuthRequired ?? parseBoolEnv('GITGW_PATCH_AUTH_REQUIRED', false);
-    this._patchKeyStore = new PatchKeyStore({
-      keysFile: this.patchKeysFile,
-      inlineKeys: this.patchKeys,
-      sharedKey: this.patchApiKey,
-      authRequired: this.patchAuthRequired,
-    });
 
     this._tokenResolved = false;
     this._cachedToken = '';
@@ -388,37 +366,7 @@ class Settings {
   }
 
   validateStartup() {
-    const warnings = [];
-    if (this.noAuth) {
-      warnings.push('WARN: [git-gateway] RUNNING IN EXPLICIT NO-AUTH MODE (CI/SELF-TEST ONLY)');
-    } else {
-      const tok = String(this.adminToken || '').trim();
-      if (!tok || tok.toLowerCase().startsWith('change-me-') || tok.length < 16) {
-        throw new Error(
-          'GITGW_ADMIN_TOKEN must be non-empty, must not start with "change-me-", and must be at least 16 characters long (or set GITGW_NO_AUTH=true for CI/self-test only)'
-        );
-      }
-    }
-    // 白名单写错在运行期是静默的：ipMatchesTrusted 直接跳过该条，对端一律按不可信处理，
-    // 转发头整条被丢弃。只有启动时说出来，「写了 nginx 地址却不生效」才不用靠翻日志排查。
-    const audit = auditTrustedProxies(this.trustedProxies);
-    for (const bad of audit.invalid) {
-      warnings.push(`WARN: [git-gateway] GITGW_TRUSTED_PROXIES 条目「${bad.rule}」不会生效：${bad.reason}`);
-    }
-    for (const wide of audit.open) {
-      warnings.push(
-        `WARN: [git-gateway] GITGW_TRUSTED_PROXIES 条目「${wide}」匹配所有对端：任何客户端都能伪造 ` +
-          'CF-Connecting-IP 自选锁定 key，管理员口令的渐进锁定同时失效。仅调试时这样配。'
-      );
-    }
-    if (this.trustProxyHeaders && audit.valid.length === 0) {
-      warnings.push(
-        'WARN: [git-gateway] GITGW_TRUST_PROXY=true 但 GITGW_TRUSTED_PROXIES ' +
-          (audit.invalid.length > 0 ? `里 ${audit.invalid.length} 条条目全部非法（见上）` : '为空') +
-          '：没有对端被授权，所有客户端塌缩为代理 IP 这一个锁定 key。'
-      );
-    }
-    return { ok: true, warning: warnings.length > 0 ? warnings.join('\n') : null };
+    return validateGitGateStartup(this);
   }
 
   activeRules() {

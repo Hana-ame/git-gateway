@@ -34,7 +34,7 @@ jobs:
       - name: node --check every source file
         run: |
           set -e
-          for f in index.js src/*.js tests/*.js; do
+          for f in index.js src/*.js src/gate/*.js tests/*.js; do
             node --check "$f"
             echo "✓ $f"
           done
@@ -47,6 +47,18 @@ jobs:
             console.log('✓ src/' + m + '.js');
           }
           "
+
+      - name: Forbid any changelog.md file (case-insensitive)
+        run: |
+          found=$(find . -path './.git' -prune -o -path './node_modules' -prune -o -iname 'changelog.md' -print)
+          if [ -n "$found" ]; then
+            echo "::error::Forbidden changelog.md file(s) found (move into changelog/<version>.md):"
+            echo "$found"
+            exit 1
+          fi
+
+      - name: Gate/feature boundary check
+        run: node scripts/check-gate-boundary.mjs
 
       - name: Zero third-party dependencies
         run: |

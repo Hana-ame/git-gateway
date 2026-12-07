@@ -1,5 +1,11 @@
 # git-gateway 安全加固与命名空间收敛 Changelog
 
+## v3.4.8 (2026-12-07)
+
+- 新增独立门禁模块 `src/gate/`（`index.js`、`config.js`、`patchAuth.js`、`trustedIp.js`、`README.md`），业务路由与配置彻底解耦，`GITGW_NO_AUTH=true` 单点切换 Noop Gate；
+- `src/gate/index.js` 补齐 `handlePatchSubmission` 429 响应的 `Retry-After` 头；
+- 新增 `scripts/check-gate-boundary.mjs` 并接入 `.github/workflows/ci.yml`（详见 `changelog/v3.4.8-gate-module-separation.md`）。
+
 ## v3.2.1-remediation
 
 ### 1. 要求（Requirements）

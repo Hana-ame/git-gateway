@@ -3,19 +3,17 @@
 
 const crypto = require('crypto');
 const http = require('http');
-const net = require('net');
 const { isValidRepoSegment } = require('./config');
 const { ContentStore } = require('./store');
 const { GitHubClient, GitHubAPIError } = require('./githubClient');
-const { normalizeIp, ipMatchesTrusted } = require('./trustedIp');
 const { GitPatchEngine, PatchValidationError } = require('./gitOps');
 const { handleGitSmartHttp, readBoundedBody } = require('./gitProxy');
 const { validatePatchSubmission } = require('./models');
-const { safeTokenEqual } = require('./patchAuth');
+const { createGitGate, getClientIp, isTrustedProxyRequest } = require('./gate');
 const { renderAgentLanding, renderTodoPage } = require('./promptRenderer');
 const { renderAdminHtml } = require('./adminUi');
 
-const VERSION = '3.4.7-node';
+const VERSION = '3.4.8-node';
 const PR_CI_RE = /^prs\/(\d+)\/ci$/;
 const PR_LOGS_RE = /^prs\/(\d+)\/logs$/;
 const JOB_LOGS_RE = /^actions\/jobs\/(\d+)\/logs$/;
@@ -92,11 +90,10 @@ function inferBaseUrl(req, settings) {
   let proto = 'http';
   const fallbackHost = `${settings.host}:${settings.port}`;
   let host = isValidHostHeader(req.headers.host) ? String(req.headers.host).trim() : fallbackHost;
-  const socketIp = normalizeIp(req.socket?.remoteAddress || 'unknown');
   const hops = Number.isInteger(settings.trustProxyHops)
     ? Math.max(0, settings.trustProxyHops)
     : (settings.trustProxyHeaders ? 1 : 0);
-  if (settings.trustProxyHeaders && hops > 0 && ipMatchesTrusted(socketIp, settings.trustedProxies)) {
+  if (isTrustedProxyRequest(req, settings)) {
     if (req.headers['x-forwarded-proto']) {
       const candidateProto = pickRightmostHop(req.headers['x-forwarded-proto'], hops).toLowerCase();
       if (candidateProto === 'http' || candidateProto === 'https') {
@@ -121,130 +118,6 @@ function parseIntParam(urlObj, name, { defaultVal, min, max }) {
   }
   const n = Number.parseInt(raw.trim(), 10);
   return { ok: true, value: Math.max(min, Math.min(max, n)) };
-}
-
-function createAdminAuthGuard() {
-  const records = new Map();
-  const MAX_ENTRIES = 10000;
-  function prune(now) {
-    if (records.size < MAX_ENTRIES) return;
-    for (const [k, rec] of records.entries()) {
-      if (rec.lockedUntil <= now && now - rec.lastFailAt > 30 * 60 * 1000) records.delete(k);
-    }
-    while (records.size >= MAX_ENTRIES) {
-      const oldest = records.keys().next().value;
-      if (oldest === undefined) break;
-      records.delete(oldest);
-    }
-  }
-  return {
-    checkLocked(ip, now = Date.now()) {
-      const rec = records.get(ip);
-      if (rec && rec.lockedUntil > now) {
-        return { locked: true, retryAfterSec: Math.max(1, Math.ceil((rec.lockedUntil - now) / 1000)) };
-      }
-      return { locked: false, retryAfterSec: 0 };
-    },
-    recordFailure(ip, now = Date.now()) {
-      prune(now);
-      const prev = records.get(ip);
-      const failures = prev && now - prev.lastFailAt <= 30 * 60 * 1000 ? prev.failures + 1 : 1;
-      let lockSec = 0;
-      if (failures >= 6) lockSec = 900;
-      else if (failures === 5) lockSec = 300;
-      else if (failures === 4) lockSec = 60;
-      const lockedUntil = lockSec > 0 ? now + lockSec * 1000 : 0;
-      records.set(ip, { failures, lastFailAt: now, lockedUntil });
-      return { locked: lockSec > 0, retryAfterSec: lockSec };
-    },
-    recordSuccess(ip) {
-      records.delete(ip);
-    },
-  };
-}
-
-
-/**
- * 严格解析一个 IP 字面量。
- * 头里的值来自网络：可能是域名、带端口、逗号拼接的多值，只接受 net.isIP 认可的裸地址；
- * 非法值返回 null，调用方退回 socket IP。
- */
-function parseIpLiteral(value) {
-  if (typeof value !== 'string') return null;
-  const raw = value.trim();
-  if (!raw || raw.length > 64) return null;
-  const bare = raw.startsWith('[') && raw.endsWith(']') ? raw.slice(1, -1) : raw;
-  if (net.isIP(bare) === 0) return null;
-  return normalizeIp(bare);
-}
-
-function getClientIp(req, settingsOrTrust) {
-  const socketIp = normalizeIp(req.socket?.remoteAddress || 'unknown');
-  const trustProxy = typeof settingsOrTrust === 'boolean' ? settingsOrTrust : Boolean(settingsOrTrust?.trustProxyHeaders);
-  const trustXRealIp = typeof settingsOrTrust === 'object' ? Boolean(settingsOrTrust?.trustXRealIp) : false;
-  const hops = typeof settingsOrTrust === 'object' && Number.isInteger(settingsOrTrust?.trustProxyHops)
-    ? Math.max(0, settingsOrTrust.trustProxyHops)
-    : (trustProxy ? 1 : 0);
-  const trustedProxies = typeof settingsOrTrust === 'object' && Array.isArray(settingsOrTrust?.trustedProxies)
-    ? settingsOrTrust.trustedProxies
-    : ['172.16.0.0/12'];
-
-  if (trustProxy && hops > 0 && ipMatchesTrusted(socketIp, trustedProxies)) {
-    // 唯一权威来源：nginx 用 `$remote_addr` 覆写的单值头（Cloudflare 的标准头名）。
-    const fromCfHeader = parseIpLiteral(req.headers['cf-connecting-ip']);
-    if (fromCfHeader) return fromCfHeader;
-    // 兼容尚未升级的 nginx。两条回退分支同样过 parseIpLiteral：X-Real-IP 与 XFF
-    // 都是攻击者可达的字符串，直接拿去做锁定 key 会让 "garbage" 各自占一个桶，
-    // 轮换垃圾值即可绕开管理员口令的渐进锁定。解析失败则落回 socketIp。
-    if (trustXRealIp) {
-      const fromRealIp = parseIpLiteral(req.headers['x-real-ip']);
-      if (fromRealIp) return fromRealIp;
-    }
-    const parts = String(req.headers['x-forwarded-for'] || '')
-      .split(',')
-      .map((s) => s.trim())
-      .filter(Boolean);
-    if (parts.length > 0) {
-      const idx = Math.max(0, parts.length - hops);
-      const hop = parseIpLiteral(parts[idx]);
-      if (hop) return hop;
-    }
-  }
-  return socketIp;
-}
-
-function verifyAdmin(req, settings, adminGuard = null) {
-  if (settings.noAuth) {
-    return { ok: true };
-  }
-  if (!settings.adminToken) {
-    return { ok: false, status: 503, error: 'GITGW_ADMIN_TOKEN is not configured on the server' };
-  }
-  const ip = getClientIp(req, settings);
-  if (adminGuard) {
-    const lock = adminGuard.checkLocked(ip);
-    if (lock.locked) {
-      return { ok: false, status: 429, retryAfterSec: lock.retryAfterSec, error: `too many failed admin attempts; retry after ${lock.retryAfterSec}s` };
-    }
-  }
-  const auth = String(req.headers.authorization || '');
-  let token = '';
-  if (auth.toLowerCase().startsWith('bearer ')) {
-    token = auth.slice(7).trim();
-  } else if (req.headers['x-admin-token']) {
-    token = String(req.headers['x-admin-token']).trim();
-  }
-  if (!safeTokenEqual(token, settings.adminToken)) {
-    if (adminGuard) {
-      const fail = adminGuard.recordFailure(ip);
-      if (fail.locked) {
-        return { ok: false, status: 429, retryAfterSec: fail.retryAfterSec, error: `too many failed admin attempts; retry after ${fail.retryAfterSec}s` };
-      }
-    }
-    return { ok: false, status: 401, error: 'invalid admin token' };
-  }
-  if (adminGuard) adminGuard.recordSuccess(ip);
-  return { ok: true };
 }
 
 async function readContentBody(req, maxBytes = 2 * 1024 * 1024) {
@@ -287,57 +160,27 @@ function formatLogsAsText(data) {
   return lines.join('\n');
 }
 
-function createGatewayHandler(settings) {
-  const adminGuard = createAdminAuthGuard();
-  const patchAuthGuard = createAdminAuthGuard();
+function createGatewayHandler(settings, deps = {}) {
+  const gate = deps.gate || createGitGate(settings);
   const store = new ContentStore(settings.contentDir);
   const gh = new GitHubClient(settings);
   const gitEngine = new GitPatchEngine(settings);
 
   async function handlePatchSubmission(req, res, urlObj, owner, repo, repoBaseUrl) {
-    let patchAuth;
-    if (settings.noAuth) {
-      patchAuth = { ok: true, mode: 'no_auth', nickname: null };
-    } else {
-      const ip = getClientIp(req, settings);
-      const patchAuthEnabled = settings.patchAuthInfo().enabled;
-      if (patchAuthEnabled) {
-        const lock = patchAuthGuard.checkLocked(ip);
-        if (lock.locked) {
-          return sendJson(res, 429, {
-            ok: false,
-            status: 'failed',
-            repo: `${owner}/${repo}`,
-            error: 'too many failed auth attempts',
-            detail: `too many failed auth attempts; retry after ${lock.retryAfterSec}s`,
-          });
-        }
-      }
-      patchAuth = settings.authenticatePatch(req, owner, repo);
-      if (!patchAuth.ok) {
-        if (patchAuth.status === 401) {
-          const fail = patchAuthGuard.recordFailure(ip);
-          if (fail.locked) {
-            return sendJson(res, 429, {
-              ok: false,
-              status: 'failed',
-              repo: `${owner}/${repo}`,
-              error: 'too many failed auth attempts',
-              detail: `too many failed auth attempts; retry after ${fail.retryAfterSec}s`,
-            });
-          }
-        }
-        return sendJson(res, patchAuth.status, {
+    const patchAuth = gate.checkPatch(req, owner, repo);
+    if (!patchAuth.ok) {
+      return sendJson(
+        res,
+        patchAuth.status,
+        {
           ok: false,
           status: 'failed',
           repo: `${owner}/${repo}`,
           error: patchAuth.error,
           detail: patchAuth.detail,
-        });
-      }
-      if (patchAuthEnabled && patchAuth.mode !== 'open') {
-        patchAuthGuard.recordSuccess(ip);
-      }
+        },
+        patchAuth.headers || {}
+      );
     }
 
     const rawBody = await readBoundedBody(req, settings.maxPatchBytes);
@@ -374,18 +217,15 @@ function createGatewayHandler(settings) {
       return sendJson(res, 400, { ok: false, status: 'failed', error: 'invalid submission', detail: err.message });
     }
 
-    if (patchAuth.mode === 'key' && rawInput && typeof rawInput === 'object' && !Array.isArray(rawInput)) {
-      const providedNick = String(rawInput.nickname || '').trim();
-      if (providedNick && providedNick.toLowerCase() !== patchAuth.nickname.toLowerCase()) {
-        return sendJson(res, 403, {
-          ok: false,
-          status: 'failed',
-          repo: `${owner}/${repo}`,
-          error: 'nickname mismatch',
-          detail: `nickname '${providedNick}' does not match key owner '${patchAuth.nickname}'`,
-        });
-      }
-      rawInput.nickname = patchAuth.nickname;
+    const nickBound = gate.bindPatchNickname(patchAuth, rawInput);
+    if (!nickBound.ok) {
+      return sendJson(res, nickBound.status, {
+        ok: false,
+        status: 'failed',
+        repo: `${owner}/${repo}`,
+        error: nickBound.error,
+        detail: nickBound.detail,
+      });
     }
 
     let sub;
@@ -488,16 +328,14 @@ function createGatewayHandler(settings) {
           ok: true,
           version: VERSION,
           runtime: 'node',
-          no_auth: Boolean(settings.noAuth),
+          ...gate.healthInfo(),
           git_owner: settings.gitOwner || null,
           github_token_configured: Boolean(settings.resolveGithubToken()),
           github_token_source: settings.tokenSource(),
-          admin_token_configured: Boolean(settings.adminToken),
           repo_rules_configured: Boolean(settings.repoRulesFile),
           repo_rules_count: settings.activeRules().length,
           repo_aliases: settings.repoAliases,
           local_storage: 'persistent bare repo cache + ephemeral git worktrees',
-          patch_auth: settings.patchAuthInfo(),
           content_store: {
             mode: storeInfo.mode,
             configured: storeInfo.configured,
@@ -574,14 +412,14 @@ function createGatewayHandler(settings) {
           ) {
             return sendAdminHtml(res);
           }
-          const auth = verifyAdmin(req, settings, adminGuard);
-          if (!auth.ok) return sendJson(res, auth.status, { ok: false, detail: auth.error }, auth.retryAfterSec ? { 'Retry-After': String(auth.retryAfterSec) } : {});
+          const auth = gate.checkAdmin(req);
+          if (!auth.ok) return sendJson(res, auth.status, { ok: false, detail: auth.error }, auth.headers || {});
           return sendJson(res, 404, { ok: false, detail: 'admin path must end with /prompt or /todo' });
         }
 
         if (adminSubpath === 'prompt') {
-          const auth = verifyAdmin(req, settings, adminGuard);
-          if (!auth.ok) return sendJson(res, auth.status, { ok: false, detail: auth.error }, auth.retryAfterSec ? { 'Retry-After': String(auth.retryAfterSec) } : {});
+          const auth = gate.checkAdmin(req);
+          if (!auth.ok) return sendJson(res, auth.status, { ok: false, detail: auth.error }, auth.headers || {});
           if (method === 'GET') return sendJson(res, 200, { ok: true, ...store.getGlobalPrompt() });
           if (method === 'PUT') {
             const body = await readContentBody(req);
@@ -592,8 +430,8 @@ function createGatewayHandler(settings) {
           return sendJson(res, 405, { ok: false, detail: 'method not allowed' });
         }
 
-        const auth = verifyAdmin(req, settings, adminGuard);
-        if (!auth.ok) return sendJson(res, auth.status, { ok: false, detail: auth.error }, auth.retryAfterSec ? { 'Retry-After': String(auth.retryAfterSec) } : {});
+        const auth = gate.checkAdmin(req);
+        if (!auth.ok) return sendJson(res, auth.status, { ok: false, detail: auth.error }, auth.headers || {});
         let rawRepo;
         let kind;
         if (adminSubpath.endsWith('/prompt')) {
