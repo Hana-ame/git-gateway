@@ -86,7 +86,7 @@ const TEST_TIMEOUT_MS = 300_000;
     security: 'Patch Key 鉴权被绕过（无 Key 也能提交）',
     description:
       '把缺少或错误 Key 时的拒绝分支改成直接放行，验证未授权提交必须被拦截',
-    file: 'src/patchAuth.js',
+    file: 'src/gate/patchAuth.js',
     find: `    const token = PatchKeyStore.extractToken(req);
     if (!token) {
       return {
@@ -107,7 +107,7 @@ const TEST_TIMEOUT_MS = 300_000;
     security: '独立 Key 绑定的 nickname 可被冒充覆盖',
     description:
       '删掉 nickname 与 Key 归属不一致时的 403 拦截，验证冒充他人分支必须被测试抓住',
-    file: 'src/app.js',
+    file: 'src/gate/index.js',
     find: `      if (providedNick && providedNick.toLowerCase() !== patchAuth.nickname.toLowerCase()) {
         return sendJson(res, 403, {
           ok: false,
@@ -129,7 +129,7 @@ const TEST_TIMEOUT_MS = 300_000;
       '管理口令的渐进锁定退化成「所有客户端共用一个桶」。',
     // v3.4.6 起判定逻辑抽到 src/trustedIp.js 的 parseTrustedRule（校验与匹配同源），
     // find 目标文件随之改；前缀上限仍在同一行。
-    file: 'src/trustedIp.js',
+    file: 'src/gate/trustedIp.js',
     find: `  const bits = addr.family === 4 ? 32 : 128;`,
     replace: `  const bits = 32;`,
     guardTest: 'AUDIT-LOCK-9d',
@@ -140,7 +140,7 @@ const TEST_TIMEOUT_MS = 300_000;
     description:
       '让非法条目仍然被识别、但不再产生任何警告 —— 运行期静默的老问题原样回来：' +
       '写明明白白的 localhost / 10.0.0.0/64，启动日志里一个字都没有。',
-    file: 'src/config.js',
+    file: 'src/gate/config.js',
     find: `    for (const bad of audit.invalid) {`,
     replace: `    for (const bad of []) {`,
     guardTest: 'AUDIT-LOCK-9f',
