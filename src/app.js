@@ -15,7 +15,7 @@ const { safeTokenEqual } = require('./patchAuth');
 const { renderAgentLanding, renderTodoPage } = require('./promptRenderer');
 const { renderAdminHtml } = require('./adminUi');
 
-const VERSION = '3.4.6-node';
+const VERSION = '3.4.7-node';
 const PR_CI_RE = /^prs\/(\d+)\/ci$/;
 const PR_LOGS_RE = /^prs\/(\d+)\/logs$/;
 const JOB_LOGS_RE = /^actions\/jobs\/(\d+)\/logs$/;
@@ -129,7 +129,7 @@ function createAdminAuthGuard() {
   function prune(now) {
     if (records.size < MAX_ENTRIES) return;
     for (const [k, rec] of records.entries()) {
-      if (rec.lockedUntil <= now && now - rec.lastFailAt > 15 * 60 * 1000) records.delete(k);
+      if (rec.lockedUntil <= now && now - rec.lastFailAt > 30 * 60 * 1000) records.delete(k);
     }
     while (records.size >= MAX_ENTRIES) {
       const oldest = records.keys().next().value;
@@ -148,7 +148,7 @@ function createAdminAuthGuard() {
     recordFailure(ip, now = Date.now()) {
       prune(now);
       const prev = records.get(ip);
-      const failures = prev && now - prev.lastFailAt <= 15 * 60 * 1000 ? prev.failures + 1 : 1;
+      const failures = prev && now - prev.lastFailAt <= 30 * 60 * 1000 ? prev.failures + 1 : 1;
       let lockSec = 0;
       if (failures >= 6) lockSec = 900;
       else if (failures === 5) lockSec = 300;
@@ -224,7 +224,7 @@ function verifyAdmin(req, settings, adminGuard = null) {
   if (adminGuard) {
     const lock = adminGuard.checkLocked(ip);
     if (lock.locked) {
-      return { ok: false, status: 429, error: `too many failed admin attempts; retry after ${lock.retryAfterSec}s` };
+      return { ok: false, status: 429, retryAfterSec: lock.retryAfterSec, error: `too many failed admin attempts; retry after ${lock.retryAfterSec}s` };
     }
   }
   const auth = String(req.headers.authorization || '');
@@ -238,7 +238,7 @@ function verifyAdmin(req, settings, adminGuard = null) {
     if (adminGuard) {
       const fail = adminGuard.recordFailure(ip);
       if (fail.locked) {
-        return { ok: false, status: 429, error: `too many failed admin attempts; retry after ${fail.retryAfterSec}s` };
+        return { ok: false, status: 429, retryAfterSec: fail.retryAfterSec, error: `too many failed admin attempts; retry after ${fail.retryAfterSec}s` };
       }
     }
     return { ok: false, status: 401, error: 'invalid admin token' };
@@ -575,13 +575,13 @@ function createGatewayHandler(settings) {
             return sendAdminHtml(res);
           }
           const auth = verifyAdmin(req, settings, adminGuard);
-          if (!auth.ok) return sendJson(res, auth.status, { ok: false, detail: auth.error });
+          if (!auth.ok) return sendJson(res, auth.status, { ok: false, detail: auth.error }, auth.retryAfterSec ? { 'Retry-After': String(auth.retryAfterSec) } : {});
           return sendJson(res, 404, { ok: false, detail: 'admin path must end with /prompt or /todo' });
         }
 
         if (adminSubpath === 'prompt') {
           const auth = verifyAdmin(req, settings, adminGuard);
-          if (!auth.ok) return sendJson(res, auth.status, { ok: false, detail: auth.error });
+          if (!auth.ok) return sendJson(res, auth.status, { ok: false, detail: auth.error }, auth.retryAfterSec ? { 'Retry-After': String(auth.retryAfterSec) } : {});
           if (method === 'GET') return sendJson(res, 200, { ok: true, ...store.getGlobalPrompt() });
           if (method === 'PUT') {
             const body = await readContentBody(req);
@@ -593,7 +593,7 @@ function createGatewayHandler(settings) {
         }
 
         const auth = verifyAdmin(req, settings, adminGuard);
-        if (!auth.ok) return sendJson(res, auth.status, { ok: false, detail: auth.error });
+        if (!auth.ok) return sendJson(res, auth.status, { ok: false, detail: auth.error }, auth.retryAfterSec ? { 'Retry-After': String(auth.retryAfterSec) } : {});
         let rawRepo;
         let kind;
         if (adminSubpath.endsWith('/prompt')) {

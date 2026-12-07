@@ -28,10 +28,12 @@ function normalizeIp(raw) {
     const lo = parseInt(mapped[2], 16);
     return `${hi >>> 8}.${hi & 0xff}.${lo >>> 8}.${lo & 0xff}`;
   }
-  if (bare.startsWith('::ffff:')) {
-    const rest = bare.slice(7);
+  const lower = bare.toLowerCase();
+  if (lower.startsWith('::ffff:')) {
+    const rest = lower.slice(7);
     if (net.isIP(rest) === 4) return rest;
   }
+  if (net.isIP(lower) === 6) return lower;
   return bare;
 }
 
@@ -56,7 +58,8 @@ function ipv4ToUint32(ip) {
  * 是配置字符串与 socket 地址，必须自己收口。
  */
 function ipv6ToBigInt(raw) {
-  const s = String(raw || '').replace(/^\[|\]$/g, '');
+  let s = String(raw || '').trim();
+  if (s.startsWith('[') && s.endsWith(']')) s = s.slice(1, -1);
   if (net.isIP(s) !== 6) return null;
   return parseIpv6ToBigInt(s.split('%')[0]);
 }
