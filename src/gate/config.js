@@ -77,7 +77,7 @@ function validateGitGateStartup(settings) {
     }
   }
   const audit = auditTrustedProxies(settings.trustedProxies);
-  for (const bad of []) {
+  for (const bad of audit.invalid) {
     warnings.push(`WARN: [git-gateway] GITGW_TRUSTED_PROXIES 条目「${bad.rule}」不会生效：${bad.reason}`);
   }
   for (const wide of audit.open) {
