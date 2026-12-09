@@ -156,6 +156,7 @@ class GitPatchEngine {
     fs.mkdirSync(this.cacheDir, { recursive: true });
     this._repoChains = new Map();
     this._activeCacheDirs = new Map();
+    this._evictingCacheDirs = new Map();
     this._cleanupStaleWorkDirs();
   }
 
@@ -286,12 +287,25 @@ class GitPatchEngine {
     const toRemove = stats.slice(0, Math.min(excess, stats.length));
     for (const item of toRemove) {
       if ((this._activeCacheDirs.get(item.full) || 0) > 0) continue;
-      await fsp.rm(item.full, { recursive: true, force: true }).catch(() => {});
+      if (this._evictingCacheDirs.has(item.full)) continue;
+      const evictPromise = fsp.rm(item.full, { recursive: true, force: true }).catch(() => {});
+      this._evictingCacheDirs.set(item.full, evictPromise);
+      try {
+        await evictPromise;
+      } finally {
+        if (this._evictingCacheDirs.get(item.full) === evictPromise) {
+          this._evictingCacheDirs.delete(item.full);
+        }
+      }
     }
   }
 
   async _ensureBareRepo(owner, repo) {
     const bareDir = this._bareCachePath(owner, repo);
+    const pendingEvict = this._evictingCacheDirs.get(bareDir);
+    if (pendingEvict) {
+      await pendingEvict;
+    }
     const remoteUrl = this._remoteUrl(owner, repo);
     const headFile = path.join(bareDir, 'HEAD');
 

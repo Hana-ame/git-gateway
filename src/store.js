@@ -71,6 +71,7 @@ class ContentStore {
   constructor(contentDir = null) {
     this._dir = contentDir ? path.resolve(contentDir) : null;
     this._statePath = this._dir ? path.join(this._dir, 'content.json') : null;
+    this._reposDir = this._dir ? path.join(this._dir, 'repos') : null;
     this._persistent = false;
     this._degradedReason = null;
     this._lastError = null;
@@ -90,6 +91,7 @@ class ContentStore {
   _initPersistence() {
     try {
       fs.mkdirSync(this._dir, { recursive: true });
+      if (this._reposDir) fs.mkdirSync(this._reposDir, { recursive: true });
       const probe = path.join(this._dir, `.write-probe-${process.pid}-${Date.now()}`);
       fs.writeFileSync(probe, 'ok', 'utf-8');
       fs.unlinkSync(probe);
@@ -126,14 +128,32 @@ class ContentStore {
     this._sig = null;
   }
 
+  _repoShardPath(key) {
+    if (!this._reposDir) return null;
+    return path.join(this._reposDir, `${encodeURIComponent(key)}.json`);
+  }
+
   _signature() {
-    if (!this._statePath) return null;
-    try {
-      const st = fs.statSync(this._statePath);
-      return `${st.mtimeMs}:${st.size}`;
-    } catch {
-      return null;
+    if (!this._dir) return null;
+    const parts = [];
+    if (this._statePath) {
+      try {
+        const st = fs.statSync(this._statePath);
+        parts.push(`g:${st.mtimeMs}:${st.size}`);
+      } catch { /* no global file yet */ }
     }
+    if (this._reposDir) {
+      try {
+        const files = fs.readdirSync(this._reposDir).filter((f) => f.endsWith('.json') && !f.startsWith('.')).sort();
+        for (const f of files) {
+          try {
+            const st = fs.statSync(path.join(this._reposDir, f));
+            parts.push(`${f}:${st.mtimeMs}:${st.size}`);
+          } catch { /* transient rename */ }
+        }
+      } catch { /* ignore */ }
+    }
+    return parts.length > 0 ? parts.join('|') : null;
   }
 
   _reload(force = false) {
@@ -145,21 +165,41 @@ class ContentStore {
       this._state = emptyState();
       return;
     }
-    const raw = JSON.parse(fs.readFileSync(this._statePath, 'utf-8'));
-    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-      throw new Error('content store root must be a JSON object');
-    }
     const state = emptyState();
-    if (raw.global_prompt && typeof raw.global_prompt.content === 'string') {
-      state.global_prompt = raw.global_prompt;
-    }
-    for (const key of ['repo_prompts', 'repo_todos']) {
-      if (raw[key] && typeof raw[key] === 'object') {
-        for (const [k, v] of Object.entries(raw[key])) {
-          if (v && typeof v === 'object' && typeof v.content === 'string') {
-            state[key][k.toLowerCase()] = v;
+    if (this._statePath && fs.existsSync(this._statePath)) {
+      const raw = JSON.parse(fs.readFileSync(this._statePath, 'utf-8'));
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+        throw new Error('content store root must be a JSON object');
+      }
+      if (raw.global_prompt && typeof raw.global_prompt.content === 'string') {
+        state.global_prompt = raw.global_prompt;
+      }
+      for (const key of ['repo_prompts', 'repo_todos']) {
+        if (raw[key] && typeof raw[key] === 'object') {
+          for (const [k, v] of Object.entries(raw[key])) {
+            if (v && typeof v === 'object' && typeof v.content === 'string') {
+              state[key][k.toLowerCase()] = v;
+            }
           }
         }
+      }
+    }
+    if (this._reposDir && fs.existsSync(this._reposDir)) {
+      const files = fs.readdirSync(this._reposDir).filter((f) => f.endsWith('.json') && !f.startsWith('.')).sort();
+      for (const f of files) {
+        try {
+          const shard = JSON.parse(fs.readFileSync(path.join(this._reposDir, f), 'utf-8'));
+          if (!shard || typeof shard !== 'object' || typeof shard.repo_key !== 'string') continue;
+          const rk = shard.repo_key.toLowerCase();
+          if (shard.prompt === null) {
+            delete state.repo_prompts[rk];
+          } else if (shard.prompt && typeof shard.prompt.content === 'string') {
+            state.repo_prompts[rk] = shard.prompt;
+          }
+          if (shard.todo && typeof shard.todo.content === 'string') {
+            state.repo_todos[rk] = shard.todo;
+          }
+        } catch { /* ignore transient shard read */ }
       }
     }
     this._state = state;
@@ -328,6 +368,125 @@ class ContentStore {
     }
   }
 
+  _writeFileAtomic(targetPath, payloadObj) {
+    const dir = path.dirname(targetPath);
+    const tmp = path.join(dir, `.tmp-${crypto.randomBytes(6).toString('hex')}.json`);
+    let fd = null;
+    try {
+      const payload = JSON.stringify(payloadObj, null, 2);
+      fd = fs.openSync(tmp, 'w');
+      fs.writeFileSync(fd, payload, 'utf-8');
+      fs.fsyncSync(fd);
+      fs.closeSync(fd);
+      fd = null;
+      fs.renameSync(tmp, targetPath);
+      this._sig = this._signature();
+    } catch (err) {
+      if (fd !== null) {
+        try { fs.closeSync(fd); } catch { /* ignore */ }
+      }
+      try { fs.unlinkSync(tmp); } catch { /* ignore */ }
+      this._lastError = `${err.code || err.name}: ${err.message}`;
+      throw err;
+    }
+  }
+
+  _applyRepoShardMutation(repoKey, fn) {
+    const key = repoKey.toLowerCase();
+    if (!this._persistent || !this._reposDir) {
+      const shard = {
+        version: STATE_VERSION,
+        repo_key: key,
+        prompt: this._state.repo_prompts[key] || null,
+        todo: this._state.repo_todos[key] || null,
+      };
+      const res = fn(shard);
+      if (shard.prompt) this._state.repo_prompts[key] = shard.prompt;
+      else delete this._state.repo_prompts[key];
+      if (shard.todo) this._state.repo_todos[key] = shard.todo;
+      else delete this._state.repo_todos[key];
+      return res;
+    }
+    fs.mkdirSync(this._reposDir, { recursive: true });
+    const shardPath = this._repoShardPath(key);
+    let shard = {
+      version: STATE_VERSION,
+      repo_key: key,
+      prompt: this._state.repo_prompts[key] || null,
+      todo: this._state.repo_todos[key] || null,
+    };
+    if (fs.existsSync(shardPath)) {
+      try {
+        const parsed = JSON.parse(fs.readFileSync(shardPath, 'utf-8'));
+        if (parsed && typeof parsed === 'object') {
+          shard = {
+            version: STATE_VERSION,
+            repo_key: key,
+            prompt: parsed.prompt !== undefined ? parsed.prompt : shard.prompt,
+            todo: parsed.todo !== undefined ? parsed.todo : shard.todo,
+          };
+        }
+      } catch { /* overwrite corrupt shard */ }
+    }
+    const res = fn(shard);
+    this._writeFileAtomic(shardPath, shard);
+    if (shard.prompt) this._state.repo_prompts[key] = shard.prompt;
+    else delete this._state.repo_prompts[key];
+    if (shard.todo) this._state.repo_todos[key] = shard.todo;
+    else delete this._state.repo_todos[key];
+    this._lastError = null;
+    return res;
+  }
+
+  _withRepoLock(repoKey, fn, opts = {}) {
+    if (!this._persistent || !this._reposDir) return fn();
+    fs.mkdirSync(this._reposDir, { recursive: true });
+    const lockPath = path.join(this._reposDir, `.${encodeURIComponent(repoKey.toLowerCase())}.lock`);
+    const staleMs = opts.staleMs ?? 15_000;
+    const maxAttempts = opts.maxAttempts ?? 40;
+    let handle = null;
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      try {
+        handle = this._tryAcquireLockOnce(lockPath);
+        break;
+      } catch (err) {
+        if (err && err.code === 'EEXIST') {
+          if (this._tryReclaimStaleLock(lockPath, staleMs)) continue;
+          const waitUntil = Date.now() + 25;
+          while (Date.now() < waitUntil) { /* brief sync backoff */ }
+          continue;
+        }
+        throw err;
+      }
+    }
+    if (!handle) throw new Error(`Failed to acquire repo lock for ${repoKey}`);
+    try { return fn(); } finally { this._releaseFileLock(lockPath, handle.lockFd, handle.myIno); }
+  }
+
+  async _withRepoLockAsync(repoKey, fn, opts = {}) {
+    if (!this._persistent || !this._reposDir) return fn();
+    fs.mkdirSync(this._reposDir, { recursive: true });
+    const lockPath = path.join(this._reposDir, `.${encodeURIComponent(repoKey.toLowerCase())}.lock`);
+    const staleMs = opts.staleMs ?? 15_000;
+    const maxAttempts = opts.maxAttempts ?? 40;
+    let handle = null;
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      try {
+        handle = this._tryAcquireLockOnce(lockPath);
+        break;
+      } catch (err) {
+        if (err && err.code === 'EEXIST') {
+          if (this._tryReclaimStaleLock(lockPath, staleMs)) continue;
+          await new Promise((r) => setTimeout(r, 15));
+          continue;
+        }
+        throw err;
+      }
+    }
+    if (!handle) throw new Error(`Failed to acquire repo lock for ${repoKey}`);
+    try { return await fn(); } finally { this._releaseFileLock(lockPath, handle.lockFd, handle.myIno); }
+  }
+
   _applyMutation(fn) {
     if (this._persistent) {
       try {
@@ -408,26 +567,23 @@ class ContentStore {
   setRepoPrompt(owner, repo, content) {
     const key = `${owner}/${repo}`.toLowerCase();
     const entry = { content, updated_at: new Date().toISOString(), is_default: false, scope: 'repo' };
-    this._mutate((st) => { st.repo_prompts[key] = { ...entry }; });
+    this._withRepoLock(key, () => this._applyRepoShardMutation(key, (shard) => { shard.prompt = { ...entry }; }));
     return entry;
   }
 
   deleteRepoPrompt(owner, repo) {
     const key = `${owner}/${repo}`.toLowerCase();
-    let removed = false;
-    this._mutate((st) => {
-      if (Object.prototype.hasOwnProperty.call(st.repo_prompts, key)) {
-        delete st.repo_prompts[key];
-        removed = true;
-      }
-    });
-    return removed;
+    return this._withRepoLock(key, () => this._applyRepoShardMutation(key, (shard) => {
+      const existed = Boolean(shard.prompt);
+      shard.prompt = null;
+      return existed;
+    }));
   }
 
   setTodo(owner, repo, content) {
     const key = `${owner}/${repo}`.toLowerCase();
     const entry = { content, updated_at: new Date().toISOString(), is_default: false };
-    this._mutate((st) => { st.repo_todos[key] = { ...entry }; });
+    this._withRepoLock(key, () => this._applyRepoShardMutation(key, (shard) => { shard.todo = { ...entry }; }));
     return entry;
   }
 
@@ -440,26 +596,23 @@ class ContentStore {
   async setRepoPromptAsync(owner, repo, content) {
     const key = `${owner}/${repo}`.toLowerCase();
     const entry = { content, updated_at: new Date().toISOString(), is_default: false, scope: 'repo' };
-    await this._mutateAsync((st) => { st.repo_prompts[key] = { ...entry }; });
+    await this._withRepoLockAsync(key, () => this._applyRepoShardMutation(key, (shard) => { shard.prompt = { ...entry }; }));
     return entry;
   }
 
   async deleteRepoPromptAsync(owner, repo) {
     const key = `${owner}/${repo}`.toLowerCase();
-    let removed = false;
-    await this._mutateAsync((st) => {
-      if (Object.prototype.hasOwnProperty.call(st.repo_prompts, key)) {
-        delete st.repo_prompts[key];
-        removed = true;
-      }
-    });
-    return removed;
+    return this._withRepoLockAsync(key, () => this._applyRepoShardMutation(key, (shard) => {
+      const existed = Boolean(shard.prompt);
+      shard.prompt = null;
+      return existed;
+    }));
   }
 
   async setTodoAsync(owner, repo, content) {
     const key = `${owner}/${repo}`.toLowerCase();
     const entry = { content, updated_at: new Date().toISOString(), is_default: false };
-    await this._mutateAsync((st) => { st.repo_todos[key] = { ...entry }; });
+    await this._withRepoLockAsync(key, () => this._applyRepoShardMutation(key, (shard) => { shard.todo = { ...entry }; }));
     return entry;
   }
 }

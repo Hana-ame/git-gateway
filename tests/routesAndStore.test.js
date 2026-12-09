@@ -503,9 +503,9 @@ test('v13-lock-content-lock: ContentStore._mutate uses .content.lock and recover
     const oldDate = new Date(Date.now() - 60000);
     fs.utimesSync(lockPath, oldDate, oldDate);
 
-    const updated = store.setRepoPrompt('alice', 'demo', 'Stale lock recovery prompt');
+    const updated = store.setGlobalPrompt('Stale lock recovery prompt');
     assert.equal(updated.content, 'Stale lock recovery prompt');
-    assert.equal(store.getRepoPrompt('alice', 'demo').content, 'Stale lock recovery prompt');
+    assert.equal(store.getGlobalPrompt().content, 'Stale lock recovery prompt');
     assert.equal(fs.existsSync(lockPath), false, '.content.lock must be removed after mutation');
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
@@ -624,7 +624,7 @@ test('v340-f14-inode-guard: release never deletes a newer holder lock and dead-P
     fs.writeFileSync(lockPath, '999999:1000:deadtoken\n', 'utf-8');
     const past = new Date(Date.now() - 2000);
     fs.utimesSync(lockPath, past, past);
-    const res = await store.setRepoPromptAsync('alice', 'demo', 'reclaimed-dead-pid');
+    const res = await store.setGlobalPromptAsync('reclaimed-dead-pid');
     assert.equal(res.content, 'reclaimed-dead-pid');
     assert.equal(fs.existsSync(lockPath), false);
 
@@ -669,5 +669,76 @@ test('v340-admin-csp-nonce: Admin UI emits per-request cryptographic CSP nonce a
   } finally {
     await closeServer(server);
     fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('v349-per-repo-shard-isolation: repo prompts/TODOs persist to isolated per-repo shards without touching global .content.lock', async () => {
+  const { ContentStore } = require('../src/store');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ggw-shard-test-'));
+  try {
+    // Seed a legacy content.json to prove backward-compatible read fallback
+    fs.writeFileSync(
+      path.join(tmpDir, 'content.json'),
+      JSON.stringify({
+        version: 1,
+        global_prompt: { content: 'legacy-global', updated_at: '2026-01-01T00:00:00Z', is_default: false },
+        repo_prompts: { 'org/legacy': { content: 'legacy-repo-prompt', updated_at: '2026-01-01T00:00:00Z', is_default: false, scope: 'repo' } },
+        repo_todos: {},
+      }),
+      'utf-8'
+    );
+
+    const store = new ContentStore(tmpDir);
+    assert.equal(store.getRepoPrompt('org', 'legacy').content, 'legacy-repo-prompt');
+
+    // Concurrent writes to two independent repos persist into distinct shard files under repos/
+    await Promise.all([
+      store.setRepoPromptAsync('org', 'repo-a', 'prompt-a'),
+      store.setTodoAsync('org', 'repo-b', 'todo-b'),
+    ]);
+
+    const shardA = path.join(tmpDir, 'repos', `${encodeURIComponent('org/repo-a')}.json`);
+    const shardB = path.join(tmpDir, 'repos', `${encodeURIComponent('org/repo-b')}.json`);
+    assert.equal(fs.existsSync(shardA), true, 'expected isolated shard for org/repo-a');
+    assert.equal(fs.existsSync(shardB), true, 'expected isolated shard for org/repo-b');
+
+    const store2 = new ContentStore(tmpDir);
+    assert.equal(store2.getRepoPrompt('org', 'repo-a').content, 'prompt-a');
+    assert.equal(store2.getTodo('org', 'repo-b').content, 'todo-b');
+    assert.equal(store2.getRepoPrompt('org', 'legacy').content, 'legacy-repo-prompt');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('gitOps _ensureBareRepo awaits in-flight eviction of the same bare cache dir (TOCTOU lock)', async () => {
+  const { GitPatchEngine } = require('../src/gitOps');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ggw-evict-race-'));
+  try {
+    const ops = new GitPatchEngine({
+      tempDir: tmpDir,
+      maxCachedRepos: 1,
+      githubWebBase: 'https://github.com',
+      resolveGithubToken: () => '',
+    });
+    const bareDir = ops._bareCachePath('owner', 'repo');
+    let releaseEvict;
+    const evictGate = new Promise((resolve) => { releaseEvict = resolve; });
+    ops._evictingCacheDirs.set(bareDir, evictGate);
+
+    let cloneStarted = false;
+    ops._runGit = async () => {
+      cloneStarted = true;
+      return { code: 1, output: 'mock-stop' };
+    };
+
+    const ensurePromise = ops._ensureBareRepo('owner', 'repo').catch(() => {});
+    await new Promise((r) => setTimeout(r, 25));
+    assert.equal(cloneStarted, false, '_ensureBareRepo must wait until in-flight eviction completes');
+    releaseEvict();
+    await ensurePromise;
+    assert.equal(cloneStarted, true, '_ensureBareRepo should proceed after eviction settles');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
