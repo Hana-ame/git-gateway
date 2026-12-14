@@ -19,7 +19,7 @@ function upstreamAuthHeader(settings) {
   return 'Basic ' + Buffer.from(`x-access-token:${tok}`, 'utf-8').toString('base64');
 }
 
-function readBoundedBody(req, maxBytes) {
+function readBoundedBody(req, maxBytes, timeoutMs = 30000) {
   return new Promise((resolve, reject) => {
     const cl = Number(req.headers['content-length'] || 0);
     if (Number.isFinite(cl) && cl > maxBytes) {
@@ -31,11 +31,18 @@ function readBoundedBody(req, maxBytes) {
     const chunks = [];
     let total = 0;
     let settled = false;
+    let timer = null;
 
     const cleanup = () => {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
       req.off('data', onData);
       req.off('end', onEnd);
       req.off('error', onError);
+      req.off('aborted', onAborted);
+      req.off('close', onClose);
     };
 
     const onData = (chunk) => {
@@ -67,9 +74,35 @@ function readBoundedBody(req, maxBytes) {
       reject(err);
     };
 
+    const onAborted = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(new Error('request body aborted by client'));
+    };
+
+    const onClose = () => {
+      if (settled || req.complete) return;
+      settled = true;
+      cleanup();
+      reject(new Error('request closed before body completed'));
+    };
+
+    if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
+      timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        try { req.destroy(); } catch { /* ignore */ }
+        reject(new Error(`request body read timeout after ${timeoutMs}ms`));
+      }, timeoutMs);
+    }
+
     req.on('data', onData);
     req.on('end', onEnd);
     req.on('error', onError);
+    req.on('aborted', onAborted);
+    req.on('close', onClose);
   });
 }
 

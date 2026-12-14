@@ -36,7 +36,7 @@ test('AUDIT-LOCK-9a: 环回对端不在白名单时不得采信任何转发头',
   );
   // 显式列进白名单后才生效
   assert.equal(
-    getClientIp(req({ 'cf-connecting-ip': '203.0.113.9' }), trusted()),
+    getClientIp(req({ 'cf-connecting-ip': '203.0.113.9' }), trusted({ trustCfConnectingIp: true })),
     '203.0.113.9'
   );
 });
@@ -45,7 +45,7 @@ test('AUDIT-LOCK-9b: CF-Connecting-IP 优先于 XFF / X-Real-IP，且只接受�
   assert.equal(
     getClientIp(
       req({ 'cf-connecting-ip': '203.0.113.9', 'x-real-ip': '198.51.100.1', 'x-forwarded-for': '1.1.1.1, 203.0.113.7' }),
-      trusted({ trustXRealIp: true })
+      trusted({ trustXRealIp: true, trustCfConnectingIp: true })
     ),
     '203.0.113.9',
     'CF-Connecting-IP must win over X-Real-IP and X-Forwarded-For'
@@ -62,7 +62,7 @@ test('AUDIT-LOCK-9b: CF-Connecting-IP 优先于 XFF / X-Real-IP，且只接受�
     );
   }
   // IPv4-mapped 与裸 IPv4 共用同一个桶
-  assert.equal(getClientIp(req({ 'cf-connecting-ip': '::ffff:203.0.113.9' }), trusted()), '203.0.113.9');
+  assert.equal(getClientIp(req({ 'cf-connecting-ip': '::ffff:203.0.113.9' }), trusted({ trustCfConnectingIp: true })), '203.0.113.9');
 });
 
 test('AUDIT-LOCK-9c: XFF / X-Real-IP 回退分支同样拒绝非法字面量', () => {

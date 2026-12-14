@@ -23,6 +23,22 @@ function stripAnsi(text) {
   return String(text || '').replace(ANSI_ESCAPE_RE, '');
 }
 
+function redactLogSecrets(text) {
+  if (!text) return '';
+  let out = String(text);
+  // PEM private keys
+  out = out.replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, '[REDACTED_PRIVATE_KEY]');
+  // GitHub tokens (ghp_, gho_, ghu_, ghs_, ghr_, github_pat_)
+  out = out.replace(/\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/g, '[REDACTED_GH_TOKEN]');
+  // AWS Access Key IDs
+  out = out.replace(/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, '[REDACTED_AWS_KEY]');
+  // Authorization Bearer / Basic headers & x-access-token URLs
+  out = out.replace(/\b(Bearer\s+)[A-Za-z0-9._~+/=-]{16,}/gi, '$1[REDACTED_TOKEN]');
+  out = out.replace(/\b(Basic\s+)[A-Za-z0-9+/=]{12,}/gi, '$1[REDACTED_BASIC_AUTH]');
+  out = out.replace(/(x-access-token:)[^@\s'"]+/gi, '$1[REDACTED_TOKEN]');
+  return out;
+}
+
 function tailLines(text, maxLines) {
   if (!maxLines || maxLines <= 0) return text;
   const lines = String(text || '').split(/\r?\n/);
@@ -426,7 +442,7 @@ class GitHubClient {
       ({ status, text } = await this._downloadBoundedText(location, { 'User-Agent': 'git-gateway/3.0-node' }, maxBytes));
     }
     if (status >= 400) throw new GitHubAPIError(status, text.slice(0, 400));
-    return tailLines(stripAnsi(text), tail);
+    return redactLogSecrets(tailLines(stripAnsi(text), tail));
   }
 
   async getPrCiStatus(owner, repo, prNumber, { repoBaseUrl, bypassCache = false } = {}) {
@@ -606,6 +622,7 @@ class GitHubClient {
 }
 
 module.exports = {
+  redactLogSecrets,
   GitHubClient,
   GitHubAPIError,
   stripAnsi,

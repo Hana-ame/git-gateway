@@ -59,6 +59,7 @@ function getClientIp(req, settingsOrTrust) {
   const socketIp = normalizeIp(req.socket?.remoteAddress || 'unknown');
   const trustProxy = typeof settingsOrTrust === 'boolean' ? settingsOrTrust : Boolean(settingsOrTrust?.trustProxyHeaders);
   const trustXRealIp = typeof settingsOrTrust === 'object' ? Boolean(settingsOrTrust?.trustXRealIp) : false;
+  const trustCfConnectingIp = typeof settingsOrTrust === 'object' ? Boolean(settingsOrTrust?.trustCfConnectingIp) : false;
   const hops = typeof settingsOrTrust === 'object' && Number.isInteger(settingsOrTrust?.trustProxyHops)
     ? Math.max(0, settingsOrTrust.trustProxyHops)
     : (trustProxy ? 1 : 0);
@@ -67,8 +68,10 @@ function getClientIp(req, settingsOrTrust) {
     : ['172.16.0.0/12'];
 
   if (trustProxy && hops > 0 && ipMatchesTrusted(socketIp, trustedProxies)) {
-    const fromCfHeader = parseIpLiteral(req.headers['cf-connecting-ip']);
-    if (fromCfHeader) return fromCfHeader;
+    if (trustCfConnectingIp) {
+      const fromCfHeader = parseIpLiteral(req.headers['cf-connecting-ip']);
+      if (fromCfHeader) return fromCfHeader;
+    }
     if (trustXRealIp) {
       const fromRealIp = parseIpLiteral(req.headers['x-real-ip']);
       if (fromRealIp) return fromRealIp;

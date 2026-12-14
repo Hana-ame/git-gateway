@@ -35,6 +35,7 @@ function loadGitGateConfig(overrides = {}) {
     ? rawTrustedProxies
     : String(rawTrustedProxies).split(',').map((s) => s.trim()).filter(Boolean);
   const trustXRealIp = overrides.trustXRealIp ?? parseBoolEnv('GITGW_TRUST_X_REAL_IP', false);
+  const trustCfConnectingIp = overrides.trustCfConnectingIp ?? parseBoolEnv('GITGW_TRUST_CF_CONNECTING_IP', false);
   const adminToken = overrides.adminToken ?? process.env.GITGW_ADMIN_TOKEN ?? '';
   const patchApiKey = overrides.patchApiKey !== undefined ? overrides.patchApiKey : (process.env.GITGW_PATCH_API_KEY || '');
   const patchKeysFile = overrides.patchKeysFile !== undefined
@@ -55,6 +56,7 @@ function loadGitGateConfig(overrides = {}) {
     trustProxyHops,
     trustedProxies,
     trustXRealIp,
+    trustCfConnectingIp,
     adminToken,
     patchApiKey,
     patchKeysFile,

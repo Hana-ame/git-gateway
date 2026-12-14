@@ -155,6 +155,10 @@ class GitPatchEngine {
     fs.mkdirSync(this.workDir, { recursive: true });
     fs.mkdirSync(this.cacheDir, { recursive: true });
     this._repoChains = new Map();
+    this._activePatches = 0;
+    this._patchWaitQueue = [];
+    this.maxConcurrentPatches = Math.max(1, Number(settings.maxConcurrentPatches || process.env.GITGW_MAX_CONCURRENT_PATCHES || 4));
+    this.maxQueuedPatches = Math.max(0, Number(settings.maxQueuedPatches || process.env.GITGW_MAX_QUEUED_PATCHES || 16));
     this._activeCacheDirs = new Map();
     this._evictingCacheDirs = new Map();
     this._cleanupStaleWorkDirs();
@@ -198,10 +202,41 @@ class GitPatchEngine {
     return sanitizeGitError(raw, this.settings.resolveGithubToken());
   }
 
+  _acquireGlobalSlot() {
+    if (this._activePatches < this.maxConcurrentPatches) {
+      this._activePatches += 1;
+      return Promise.resolve();
+    }
+    if (this._patchWaitQueue.length >= this.maxQueuedPatches) {
+      return Promise.reject(
+        new PatchValidationError(429, 'patch engine busy', `too many concurrent patch jobs (limit ${this.maxConcurrentPatches}, queue ${this.maxQueuedPatches})`)
+      );
+    }
+    return new Promise((resolve) => {
+      this._patchWaitQueue.push(resolve);
+    });
+  }
+
+  _releaseGlobalSlot() {
+    if (this._patchWaitQueue.length > 0) {
+      const nextResolve = this._patchWaitQueue.shift();
+      nextResolve();
+      return;
+    }
+    this._activePatches = Math.max(0, this._activePatches - 1);
+  }
+
   _withRepoLock(owner, repo, fn) {
     const key = `${owner}/${repo}`.toLowerCase();
     const prev = this._repoChains.get(key) || Promise.resolve();
-    const next = prev.catch(() => {}).then(fn);
+    const next = prev.catch(() => {}).then(async () => {
+      await this._acquireGlobalSlot();
+      try {
+        return await fn();
+      } finally {
+        this._releaseGlobalSlot();
+      }
+    });
     this._repoChains.set(key, next);
     next.finally(() => {
       if (this._repoChains.get(key) === next) this._repoChains.delete(key);
