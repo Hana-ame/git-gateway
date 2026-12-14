@@ -10,6 +10,7 @@ const { GitPatchEngine, PatchValidationError } = require('./gitOps');
 const { handleGitSmartHttp, readBoundedBody } = require('./gitProxy');
 const { validatePatchSubmission } = require('./models');
 const { createGitGate, getClientIp, isTrustedProxyRequest } = require('./gate');
+const { attachRequestIdAndGateAudit } = require('./gate/requestId');
 const { renderAgentLanding, renderTodoPage } = require('./promptRenderer');
 const { renderAdminHtml } = require('./adminUi');
 
@@ -309,6 +310,7 @@ function createGatewayHandler(settings, deps = {}) {
 
   return async (req, res) => {
     try {
+      attachRequestIdAndGateAudit(req, res, { service: 'git-gateway', noAuth: Boolean(gate.noAuth) });
       const urlObj = new URL(req.url || '/', `http://${isValidHostHeader(req.headers.host) ? req.headers.host : 'localhost'}`);
       let pathname;
       try {
